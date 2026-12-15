@@ -677,6 +677,23 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   <form
                     onSubmit={(e) => {
                       e.preventDefault();
+                      if (/NUUGE-OWNER:[A-Za-z0-9_-]+/.test(customServerUrl)) {
+                        const res = importOwnerPairingCode(customServerUrl);
+                        if (res.ok) {
+                          setCustomApiBase('');
+                          setCustomServerUrl('');
+                          if (res.supportContact?.whatsapp) {
+                            setSupportWhatsapp(res.supportContact.whatsapp);
+                          }
+                          if (res.supportContact?.apkUrl) {
+                            setSupportApkUrl(res.supportContact.apkUrl);
+                          }
+                          void fetchAuthStatus();
+                        } else {
+                          setPairingError(res.error || 'Owner Code khaldan.');
+                        }
+                        return;
+                      }
                       const saved = setCustomApiBase(customServerUrl);
                       setCustomServerUrl(saved);
                       void fetchAuthStatus();

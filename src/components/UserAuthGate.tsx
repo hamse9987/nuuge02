@@ -14,7 +14,6 @@ import {
   Eye,
   EyeOff,
   CheckCircle2,
-  Download,
   Copy,
   Check,
 } from 'lucide-react';
@@ -90,21 +89,11 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(activationNotice ?? null);
   const [support, setSupport] = useState<SupportContact>({ whatsapp: '', email: '', apkUrl: '' });
-  const [installPrompt, setInstallPrompt] = useState<{
-    prompt: () => Promise<void>;
-    userChoice: Promise<{ outcome: string }>;
-  } | null>(null);
-  const [appInstalled, setAppInstalled] = useState(false);
 
   const isIOSDevice =
     typeof navigator !== 'undefined' &&
     (/iphone|ipad|ipod/i.test(navigator.userAgent) ||
       (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
-
-  const isStandaloneOrNative =
-    typeof window !== 'undefined' &&
-    (Boolean((window as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()) ||
-      window.matchMedia?.('(display-mode: standalone)')?.matches);
 
   useEffect(() => {
     if (prefillKey) setKeyCode(prefillKey);
@@ -119,25 +108,8 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
     apiGetSupportContact().then((sc) => {
       if (active) setSupport(sc);
     });
-    const onBeforeInstall = (e: Event) => {
-      e.preventDefault();
-      setInstallPrompt(
-        e as unknown as {
-          prompt: () => Promise<void>;
-          userChoice: Promise<{ outcome: string }>;
-        },
-      );
-    };
-    const onInstalled = () => {
-      setAppInstalled(true);
-      setInstallPrompt(null);
-    };
-    window.addEventListener('beforeinstallprompt', onBeforeInstall);
-    window.addEventListener('appinstalled', onInstalled);
     return () => {
       active = false;
-      window.removeEventListener('beforeinstallprompt', onBeforeInstall);
-      window.removeEventListener('appinstalled', onInstalled);
     };
   }, []);
 
@@ -343,56 +315,6 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
           </div>
         ) : !needsActivation ? (
           <div className="space-y-6">
-            {!isStandaloneOrNative && !appInstalled && (support.apkUrl || installPrompt || mode === 'register') && (
-              <div className="bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-2xl p-4 flex flex-col gap-3">
-                <div className="flex items-start gap-2.5">
-                  <div className="w-8 h-8 rounded-xl bg-[var(--accent-tint)] text-[var(--accent-tint-fg)] flex items-center justify-center shrink-0">
-                    <Download className="w-4 h-4" />
-                  </div>
-                  <div className="min-w-0">
-                    <div className="font-display text-sm font-bold text-[var(--text-primary)]">
-                      Install / Download Nuuge App
-                    </div>
-                    <p className="text-xs text-[var(--text-muted)] mt-0.5 leading-relaxed">
-                      Ku shub app-ka mobaylkaaga ka dibna buuxi diiwaangelinta hoose si xogtaadu ugu dhacdo Admin-ka.
-                    </p>
-                  </div>
-                </div>
-                <div className="flex flex-wrap gap-2">
-                  {support.apkUrl && (
-                    <a
-                      href={support.apkUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-bold hover:bg-[var(--accent-hover)] transition-colors"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Download Android APK
-                    </a>
-                  )}
-                  {installPrompt && (
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await installPrompt.prompt();
-                        await installPrompt.userChoice;
-                        setInstallPrompt(null);
-                      }}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent-tint)] text-[var(--accent-tint-fg)] text-xs font-bold hover:opacity-90 transition-opacity"
-                    >
-                      <Smartphone className="w-3.5 h-3.5" />
-                      Install on Phone
-                    </button>
-                  )}
-                  {!support.apkUrl && !installPrompt && (
-                    <span className="text-[11px] text-[var(--text-muted)]">
-                      Chrome: Taabo <strong>⋮</strong> → <strong>Install app / Add to Home screen</strong>
-                    </span>
-                  )}
-                </div>
-              </div>
-            )}
-
             <div className="space-y-2">
               <h1 className="font-display text-3xl font-extrabold tracking-tight">
                 {mode === 'login' ? 'Welcome back' : 'Create your account'}

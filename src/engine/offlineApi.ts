@@ -118,7 +118,7 @@ const ENV_SUPPORT_WHATSAPP =
     : '';
 
 export const DEFAULT_APK_URL =
-  'https://github.com/hamse9987/nuuge01/releases/latest/download/Nuuge.apk';
+  'https://github.com/hamse9987/nuuge02/releases/latest/download/app-debug.apk';
 
 const DEFAULT_SUPPORT: SupportContact = {
   whatsapp: ENV_SUPPORT_WHATSAPP,
@@ -229,10 +229,15 @@ function readCachedSupport(): SupportContact {
     const raw = localStorage.getItem(OFFLINE_SUPPORT_KEY);
     if (!raw) return { ...DEFAULT_SUPPORT };
     const parsed = JSON.parse(raw) as Partial<SupportContact>;
+    const rawApk = sanitizeApkUrl(parsed.apkUrl);
+    const apkUrl =
+      !rawApk || rawApk.includes('hamse9987/nuuge01/releases')
+        ? DEFAULT_APK_URL
+        : rawApk;
     return {
-      whatsapp: String(parsed.whatsapp || '').replace(/\D/g, ''),
+      whatsapp: String(parsed.whatsapp || '').replace(/\D/g, '') || ENV_SUPPORT_WHATSAPP,
       email: String(parsed.email || '').trim(),
-      apkUrl: sanitizeApkUrl(parsed.apkUrl),
+      apkUrl,
     };
   } catch {
     return { ...DEFAULT_SUPPORT };

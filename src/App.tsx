@@ -91,6 +91,7 @@ interface LoopRuntime {
   exchangerIndex: number;
   activeNumber: string | null;
   tries: number;
+  sessionBuys: number;
   boughtFlash: boolean;
   popupText: string;
   dialCode: string;
@@ -106,6 +107,7 @@ const INITIAL_LOOP: LoopRuntime = {
   exchangerIndex: 0,
   activeNumber: null,
   tries: 0,
+  sessionBuys: 0,
   boughtFlash: false,
   popupText: '',
   dialCode: '',
@@ -166,6 +168,8 @@ export default function App() {
   const userTokenRef = useRef(userToken);
   userTokenRef.current = userToken;
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const pendingDialTimerRef = useRef<number | null>(null);
+  const waitingNextDialRef = useRef(false);
   const onUssdPopupRef = useRef<(rawText: string) => void>(() => {});
 
   const navigate = (path: string) => {
@@ -279,6 +283,11 @@ export default function App() {
       window.removeEventListener('nuuge-permissions-updated', onNativePermissionsUpdated);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
       delete window.__nuugeOnUssdPopup;
+      if (pendingDialTimerRef.current !== null) {
+        window.clearTimeout(pendingDialTimerRef.current);
+        pendingDialTimerRef.current = null;
+      }
+      waitingNextDialRef.current = false;
       if (wakeLockRef.current) {
         void wakeLockRef.current.release().catch(() => undefined);
         wakeLockRef.current = null;
@@ -441,7 +450,16 @@ export default function App() {
     }
   };
 
+  const clearPendingDial = () => {
+    if (pendingDialTimerRef.current !== null) {
+      window.clearTimeout(pendingDialTimerRef.current);
+      pendingDialTimerRef.current = null;
+    }
+    waitingNextDialRef.current = false;
+  };
+
   const stopLoop = (reason: string, isError = false, triggerLimitDialog = false) => {
+    clearPendingDial();
     setNativeAndroidSessionPin('');
     releaseWakeLock();
     setLoop((prev) => ({
@@ -549,6 +567,7 @@ export default function App() {
     triesSoFar: number,
     statusNote?: string,
   ) => {
+    clearPendingDial();
     const curState = stateRef.current;
     if (!userTokenRef.current) {
       stopLoop('Signed out.', true);
@@ -575,6 +594,7 @@ export default function App() {
     const code = exchangeCode(num, curState.amount);
     const dialMode = launchRealAndroidDial(code, activeSim.subId);
     const nextTries = triesSoFar + 1;
+    const sessionBuys = triesSoFar === 0 ? 0 : loopRef.current.sessionBuys;
 
     const defaultPopup =
       dialMode === 'native'
@@ -588,6 +608,7 @@ export default function App() {
       exchangerIndex: safeIndex,
       activeNumber: num,
       tries: nextTries,
+      sessionBuys,
       boughtFlash: false,
       popupText: statusNote ?? defaultPopup,
       dialCode: code,
@@ -604,10 +625,36 @@ export default function App() {
     );
   };
 
+  const scheduleNextDial = (
+    exchangerIdx: number,
+    sim: SimCard,
+    triesSoFar: number,
+    statusNote: string,
+  ) => {
+    clearPendingDial();
+    if (!hasNativeAndroidBridge()) {
+      dialExchangerAt(exchangerIdx, sim, triesSoFar, statusNote);
+      return;
+    }
+    waitingNextDialRef.current = true;
+    setLoop((prev) => ({
+      ...prev,
+      phase: 'ANSWER',
+      popupText: statusNote,
+    }));
+    pendingDialTimerRef.current = window.setTimeout(() => {
+      pendingDialTimerRef.current = null;
+      waitingNextDialRef.current = false;
+      if (!loopRef.current.running || loopRef.current.stopping) return;
+      dialExchangerAt(exchangerIdx, sim, triesSoFar, statusNote);
+    }, 750);
+  };
+
   const processRealUssdResponse = (rawText: string, explicitKind?: PopupKind) => {
     const curLoop = loopRef.current;
     const curState = stateRef.current;
     if (!curLoop.running) return;
+    if (waitingNextDialRef.current && explicitKind === undefined) return;
 
     const activeSim =
       curState.sims.find((s) => s.subId === curState.subId) ?? curState.sims[0];
@@ -663,6 +710,7 @@ export default function App() {
       }
 
       const nextCount = (curState.countsBySimDay[key] ?? 0) + 1;
+      const nextSessionBuys = curLoop.sessionBuys + 1;
       const newBuy: BuyRecord = {
         at: Date.now(),
         exchanger: num,
@@ -688,6 +736,16 @@ export default function App() {
       };
       stateRef.current = updatedState;
       setState(updatedState);
+      loopRef.current = {
+        ...curLoop,
+        sessionBuys: nextSessionBuys,
+        boughtFlash: true,
+      };
+      setLoop((prev) => ({
+        ...prev,
+        sessionBuys: nextSessionBuys,
+        boughtFlash: true,
+      }));
       setRawUssdResponse('');
 
       void sendRealAndroidNotification(
@@ -702,11 +760,11 @@ export default function App() {
       if (nextCount >= DAILY_LIMIT) {
         const switched = tryAutoSwitchSim(simId, true);
         if (switched) {
-          dialExchangerAt(
+          scheduleNextDial(
             safeIndex,
             switched,
             curLoop.tries,
-            `SIM ${activeSim.slot} hit ${DAILY_LIMIT}/${DAILY_LIMIT}. Switched to ${switched.label} (same PIN) & dialed ${exchangeCode(num, curState.amount)}.`,
+            `SIM ${activeSim.slot} hit ${DAILY_LIMIT}/${DAILY_LIMIT}. Switched to ${switched.label} (same PIN) & dialing ${exchangeCode(num, curState.amount)}...`,
           );
           return;
         }
@@ -721,7 +779,7 @@ export default function App() {
         return;
       }
 
-      dialExchangerAt(
+      scheduleNextDial(
         safeIndex,
         activeSim,
         curLoop.tries,
@@ -738,11 +796,11 @@ export default function App() {
         return;
       }
       const nextIdx = (safeIndex + 1) % numbers.length;
-      dialExchangerAt(
+      scheduleNextDial(
         nextIdx,
         activeSim,
         curLoop.tries,
-        `${prettyNumber(num)} out of dollars. Rotated to ${prettyNumber(numbers[nextIdx])}.`,
+        `${prettyNumber(num)} out of dollars. Rotating to ${prettyNumber(numbers[nextIdx])}...`,
       );
       return;
     }
@@ -755,11 +813,11 @@ export default function App() {
           stopLoop('Stopped by user', false);
           return;
         }
-        dialExchangerAt(
+        scheduleNextDial(
           safeIndex,
           switched,
           curLoop.tries,
-          `SIM limit reached. Switched to ${switched.label} (same PIN) & dialed ${exchangeCode(num, curState.amount)}.`,
+          `SIM limit reached. Switching to ${switched.label} (same PIN) & dialing ${exchangeCode(num, curState.amount)}...`,
         );
       } else {
         stopLoop(LIMIT_ALERT_SOMALI, true, true);
@@ -774,11 +832,11 @@ export default function App() {
         stopLoop('Stopped by user', false);
         return;
       }
-      dialExchangerAt(
+      scheduleNextDial(
         safeIndex,
         activeSim,
         curLoop.tries,
-        `Network / MMI error on ${prettyNumber(num)}. Re-dialed ${exchangeCode(num, curState.amount)}.`,
+        `Network / MMI error on ${prettyNumber(num)}. Re-dialing ${exchangeCode(num, curState.amount)}...`,
       );
       return;
     }
@@ -790,11 +848,11 @@ export default function App() {
       return;
     }
     const nextIdx = (safeIndex + 1) % numbers.length;
-    dialExchangerAt(
+    scheduleNextDial(
       nextIdx,
       activeSim,
       curLoop.tries,
-      `Unknown response. Moved to ${prettyNumber(numbers[nextIdx])}.`,
+      `Unknown response. Moving to ${prettyNumber(numbers[nextIdx])}...`,
     );
   };
 
@@ -1324,6 +1382,13 @@ export default function App() {
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>
+                    Run buys:{' '}
+                    <strong className="text-[var(--text-primary)] font-semibold">
+                      {loop.sessionBuys}
+                    </strong>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span>
                     Run tries:{' '}
                     <strong className="text-[var(--text-primary)] font-semibold">
                       {loop.tries}
@@ -1654,7 +1719,7 @@ export default function App() {
                   type="button"
                   disabled={loop.stopping || startingBusy}
                   onClick={loop.running ? handleRequestStop : handleStart}
-                  className={`w-full h-14 rounded-2xl font-display text-base font-bold text-white flex items-center justify-center gap-2.5 transition-all active:scale-[0.99] disabled:opacity-50 ${
+                  className={`w-full h-14 rounded-2xl font-display text-base font-bold text-white flex items-center justify-center gap-2.5 transition-all active:scale-[0.99] disabled:opacity-50 px-4 ${
                     loop.running
                       ? 'bg-[var(--danger)] hover:opacity-90'
                       : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)]'
@@ -1662,8 +1727,11 @@ export default function App() {
                 >
                   {loop.running ? (
                     <>
-                      <Square className="w-4 h-4 fill-current" />
-                      {loop.stopping ? 'Stopping after last answer...' : 'Stop buying'}
+                      <Square className="w-4 h-4 fill-current shrink-0" />
+                      <span>{loop.stopping ? 'Stopping after last answer...' : 'Stop buying'}</span>
+                      <span className="px-2.5 py-0.5 rounded-lg bg-black/20 font-mono-tabular text-xs font-extrabold">
+                        {loop.sessionBuys} {loop.sessionBuys === 1 ? 'buy' : 'buys'} · {countToday}/{DAILY_LIMIT}
+                      </span>
                     </>
                   ) : (
                     <>
@@ -1766,14 +1834,17 @@ export default function App() {
           type="button"
           disabled={loop.stopping || startingBusy}
           onClick={loop.running ? handleRequestStop : handleStart}
-          className={`w-full h-12 rounded-xl font-display text-sm font-bold text-white flex items-center justify-center gap-2 transition-transform active:scale-[0.98] disabled:opacity-50 ${
+          className={`w-full h-12 rounded-xl font-display text-sm font-bold text-white flex items-center justify-center gap-2 transition-transform active:scale-[0.98] disabled:opacity-50 px-3 ${
             loop.running ? 'bg-[var(--danger)]' : 'bg-[var(--accent-primary)]'
           }`}
         >
           {loop.running ? (
             <>
-              <Square className="w-4 h-4 fill-current" />
-              {loop.stopping ? 'Stopping...' : `Stop · ${countToday}/${DAILY_LIMIT}`}
+              <Square className="w-4 h-4 fill-current shrink-0" />
+              <span>{loop.stopping ? 'Stopping...' : 'Stop'}</span>
+              <span className="px-2 py-0.5 rounded-lg bg-black/20 font-mono-tabular text-xs font-extrabold">
+                {loop.sessionBuys} {loop.sessionBuys === 1 ? 'buy' : 'buys'} · {countToday}/{DAILY_LIMIT}
+              </span>
             </>
           ) : (
             <>

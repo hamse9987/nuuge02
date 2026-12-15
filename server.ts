@@ -85,10 +85,13 @@ function assertSafeStorePath(targetPath: string): string {
   return resolved;
 }
 
+const DEFAULT_APK_URL =
+  'https://github.com/hamse9987/nuuge02/releases/latest/download/app-debug.apk';
+
 const DEFAULT_SUPPORT_CONTACT: SupportContact = {
   whatsapp: '',
   email: '',
-  apkUrl: '',
+  apkUrl: DEFAULT_APK_URL,
 };
 
 function sanitizeApkUrl(raw: unknown): string {
@@ -111,7 +114,11 @@ function sanitizeSupportContact(raw: Partial<SupportContact> | undefined): Suppo
   const whatsapp = rawWa.replace(/[^\d+]/g, '').slice(0, 20);
   const rawEmail = typeof raw?.email === 'string' ? raw.email.trim().toLowerCase().slice(0, 120) : '';
   const email = rawEmail && isValidEmail(rawEmail) ? rawEmail : '';
-  const apkUrl = sanitizeApkUrl(raw?.apkUrl);
+  const cleanApk = sanitizeApkUrl(raw?.apkUrl);
+  const apkUrl =
+    !cleanApk || cleanApk.includes('hamse9987/nuuge01/releases')
+      ? DEFAULT_APK_URL
+      : cleanApk;
   return { whatsapp, email, apkUrl };
 }
 

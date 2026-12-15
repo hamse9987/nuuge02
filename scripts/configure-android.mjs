@@ -116,6 +116,11 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
     private static long lastHandledAt = 0L;
     private static long lastPinTypedAt = 0L;
 
+    public static void resetLastHandled() {
+        lastText = "";
+        lastHandledAt = 0L;
+    }
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null || !MainActivity.isLoopActive()) {
@@ -169,11 +174,18 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 if (pin != null && !pin.isEmpty() && (now - lastPinTypedAt) > 1500L) {
                     AccessibilityNodeInfo editNode = findEditText(root);
                     if (editNode != null) {
-                        Bundle args = new Bundle();
-                        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, pin);
-                        editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-                        lastPinTypedAt = now;
-                        clickButtonMatching(root, new String[]{"send", "dir", "ok", "yes", "submit"});
+                        try {
+                            editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                            Bundle args = new Bundle();
+                            args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, pin);
+                            editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                            lastPinTypedAt = now;
+                            clickButtonMatching(root, new String[]{"send", "dir", "reply", "ok", "yes", "confirm", "submit", "haa"});
+                        } finally {
+                            if (editNode != root) {
+                                editNode.recycle();
+                            }
+                        }
                     }
                 }
             } else if (isSuccess) {
@@ -192,7 +204,13 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
     }
 
     private static boolean looksLikeEdahabOrUssd(String pkg, String lower) {
-        boolean isTelecomPkg = pkg.contains("phone") || pkg.contains("telecom") || pkg.contains("dialer") || pkg.contains("stk") || pkg.contains("systemui");
+        boolean isTelecomPkg = pkg.contains("phone")
+            || pkg.contains("telecom")
+            || pkg.contains("dialer")
+            || pkg.contains("incallui")
+            || pkg.contains("telephony")
+            || pkg.contains("stk")
+            || pkg.contains("systemui");
         boolean hasKeywords = lower.contains("sarrif")
             || lower.contains("shilling")
             || lower.contains("kuuguma")
@@ -233,19 +251,34 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
                 AccessibilityNodeInfo found = findEditText(child);
-                if (found != null) return found;
+                if (found != null) {
+                    if (found != child) child.recycle();
+                    return found;
+                }
+                child.recycle();
             }
         }
         return null;
     }
 
-    private static boolean clickButtonMatching(AccessibilityNodeInfo node, String[] labels) {
+    private static boolean clickButtonMatching(AccessibilityNodeInfo root, String[] labels) {
+        if (root == null) return false;
+        for (String target : labels) {
+            if (clickFirstButtonForLabel(root, target)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean clickFirstButtonForLabel(AccessibilityNodeInfo node, String target) {
         if (node == null) return false;
         CharSequence cls = node.getClassName();
         boolean isButton = cls != null && cls.toString().toLowerCase(Locale.ROOT).contains("button");
-        if (isButton && node.isClickable() && node.getText() != null) {
-            String txt = node.getText().toString().trim().toLowerCase(Locale.ROOT);
-            for (String target : labels) {
+        if (isButton && node.isClickable() && node.isEnabled()) {
+            CharSequence rawTxt = node.getText() != null ? node.getText() : node.getContentDescription();
+            if (rawTxt != null) {
+                String txt = rawTxt.toString().trim().toLowerCase(Locale.ROOT);
                 if (txt.equals(target) || txt.contains(target)) {
                     node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
                     return true;
@@ -255,7 +288,9 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
             if (child != null) {
-                if (clickButtonMatching(child, labels)) return true;
+                boolean clicked = clickFirstButtonForLabel(child, target);
+                child.recycle();
+                if (clicked) return true;
             }
         }
         return false;
@@ -279,6 +314,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.telecom.PhoneAccount;
 import android.telecom.PhoneAccountHandle;
 import android.telecom.TelecomManager;
 import android.telephony.SubscriptionInfo;
@@ -298,6 +334,7 @@ import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
 import java.util.List;
+import java.util.Locale;
 
 public class MainActivity extends BridgeActivity {
     private static final int REQ_CALL_PHONE = 1001;
@@ -550,15 +587,17 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean dialUssd(String ussdCode, int subId) {
             if (ussdCode == null || ussdCode.trim().isEmpty()) return false;
+            NuugeUssdAccessibilityService.resetLastHandled();
             Uri uri = Uri.fromParts("tel", ussdCode.trim(), null);
-            try {
-                if (hasCallPermission()) {
+            boolean canCall = hasCallPermission();
+            if (canCall) {
+                try {
                     TelecomManager tm = (TelecomManager) getSystemService(Context.TELECOM_SERVICE);
                     if (tm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                         Bundle extras = new Bundle();
                         List<PhoneAccountHandle> accounts = tm.getCallCapablePhoneAccounts();
                         if (accounts != null && !accounts.isEmpty()) {
-                            PhoneAccountHandle chosen = findHandleForSubId(accounts, subId);
+                            PhoneAccountHandle chosen = findHandleForSubId(tm, accounts, subId);
                             if (chosen != null) {
                                 extras.putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, chosen);
                             }
@@ -566,52 +605,95 @@ public class MainActivity extends BridgeActivity {
                         tm.placeCall(uri, extras);
                         return true;
                     }
+                } catch (Exception ignored) {
+                    // Fall through to Intent.ACTION_CALL below
+                }
+                try {
                     Intent callIntent = new Intent(Intent.ACTION_CALL, uri);
                     callIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                     startActivity(callIntent);
                     return true;
-                } else {
-                    Intent dialIntent = new Intent(Intent.ACTION_DIAL, uri);
-                    dialIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(dialIntent);
-                    return true;
-                }
-            } catch (Exception e) {
-                try {
-                    Intent dialIntent = new Intent(Intent.ACTION_DIAL, uri);
-                    dialIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    startActivity(dialIntent);
-                    return true;
                 } catch (Exception ignored) {
-                    return false;
+                    // Fall through to Intent.ACTION_DIAL below
                 }
+            }
+            try {
+                Intent dialIntent = new Intent(Intent.ACTION_DIAL, uri);
+                dialIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(dialIntent);
+                return true;
+            } catch (Exception ignored) {
+                return false;
             }
         }
 
         @SuppressLint("MissingPermission")
-        private PhoneAccountHandle findHandleForSubId(List<PhoneAccountHandle> accounts, int subId) {
+        private PhoneAccountHandle findHandleForSubId(
+            TelecomManager tm,
+            List<PhoneAccountHandle> accounts,
+            int subId
+        ) {
             if (accounts == null || accounts.isEmpty()) return null;
             String target = String.valueOf(subId);
             for (PhoneAccountHandle handle : accounts) {
-                if (handle.getId() != null && handle.getId().contains(target)) {
+                if (handle.getId() != null && handle.getId().equals(target)) {
                     return handle;
                 }
             }
-            // Fallback by SIM slot index matching SubscriptionManager
+
+            String targetIccId = "";
+            String targetCarrier = "";
+            int targetSlot = -1;
+            int activeListIdx = -1;
             try {
                 SubscriptionManager sm = (SubscriptionManager) getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE);
                 if (sm != null && hasPhoneStatePermission()) {
                     List<SubscriptionInfo> list = sm.getActiveSubscriptionInfoList();
                     if (list != null) {
                         for (int i = 0; i < list.size(); i++) {
-                            if (list.get(i).getSubscriptionId() == subId && i < accounts.size()) {
-                                return accounts.get(i);
+                            SubscriptionInfo info = list.get(i);
+                            if (info.getSubscriptionId() == subId) {
+                                activeListIdx = i;
+                                targetSlot = info.getSimSlotIndex();
+                                targetIccId = info.getIccId() != null ? info.getIccId().trim() : "";
+                                targetCarrier = info.getCarrierName() != null
+                                    ? info.getCarrierName().toString().trim().toLowerCase(Locale.ROOT)
+                                    : "";
+                                break;
                             }
                         }
                     }
                 }
             } catch (Exception ignored) {
-                // Fall back to first account
+                // Continue with best-effort matching
+            }
+
+            if (targetIccId.length() >= 6) {
+                String iccLower = targetIccId.toLowerCase(Locale.ROOT);
+                for (PhoneAccountHandle handle : accounts) {
+                    String hid = handle.getId() != null ? handle.getId().toLowerCase(Locale.ROOT) : "";
+                    if (hid.equals(iccLower) || hid.contains(iccLower)) {
+                        return handle;
+                    }
+                }
+            }
+
+            if (targetSlot >= 0 && targetSlot < accounts.size() && accounts.size() > 1) {
+                return accounts.get(targetSlot);
+            }
+            if (activeListIdx >= 0 && activeListIdx < accounts.size()) {
+                return accounts.get(activeListIdx);
+            }
+            if (!targetCarrier.isEmpty() && tm != null) {
+                for (PhoneAccountHandle handle : accounts) {
+                    PhoneAccount pa = tm.getPhoneAccount(handle);
+                    if (pa != null && pa.getLabel() != null) {
+                        String lbl = pa.getLabel().toString().trim().toLowerCase(Locale.ROOT);
+                        if (lbl.contains(targetCarrier) || targetCarrier.contains(lbl)) {
+                            return handle;
+                        }
+                    }
+                }
             }
             return accounts.get(0);
         }

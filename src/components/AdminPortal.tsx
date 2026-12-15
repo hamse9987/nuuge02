@@ -89,12 +89,8 @@ function getOriginKind(origin: string): 'local' | 'dev-preview' | 'public' {
   return 'public';
 }
 
-function getAppDownloadLink(apkUrl?: string): string {
-  const origin = getPublicAppOrigin();
-  if (getOriginKind(origin) === 'public') {
-    return `${origin}/?register=1`;
-  }
-  return (apkUrl && apkUrl.trim()) || DEFAULT_APK_URL;
+function getAppDownloadLink(): string {
+  return DEFAULT_APK_URL;
 }
 
 function getAdminPortalLink(): string {
@@ -102,20 +98,16 @@ function getAdminPortalLink(): string {
   return `${origin}/?admin=1`;
 }
 
-function buildAppDownloadMessage(apkUrl?: string): string {
+function buildAppDownloadMessage(): string {
   const origin = getPublicAppOrigin();
   const originKind = getOriginKind(origin);
-  const effectiveApk = (apkUrl && apkUrl.trim()) || DEFAULT_APK_URL;
-  const appUrl = getAppDownloadLink(effectiveApk);
-  const lines: string[] = [];
+  const lines = [
+    'Soo deji oo ku shub Nuuge Android APK:',
+    DEFAULT_APK_URL,
+  ];
 
   if (originKind === 'public') {
-    lines.push('Fur Nuuge Mobile oo iska diiwaangeli:', appUrl);
-    if (effectiveApk) {
-      lines.push('', 'Haddii aad rabto Android APK toos ah:', effectiveApk);
-    }
-  } else {
-    lines.push('Soo deji oo ku shub Nuuge Android APK:', effectiveApk);
+    lines.push('', 'Ama ka fur browser-kaaga si toos ah:', `${origin}/?register=1`);
   }
 
   lines.push(
@@ -324,15 +316,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       const data = await apiAdminSaveSupportContact(adminToken, {
         whatsapp: supportWhatsapp.trim(),
         email: '',
-        apkUrl: supportApkUrl.trim(),
+        apkUrl: DEFAULT_APK_URL,
       });
       if (!data.ok || !data.supportContact) {
         setSupportError(data.error || 'Could not save support settings.');
         return;
       }
       setSupportWhatsapp(data.supportContact.whatsapp || '');
-      setSupportApkUrl(data.supportContact.apkUrl || '');
-      setSupportSavedNote('Saved — customers see your WhatsApp & APK download link.');
+      setSupportApkUrl(data.supportContact.apkUrl || DEFAULT_APK_URL);
+      setSupportSavedNote('Saved — customers see this WhatsApp number on activation.');
       window.setTimeout(() => setSupportSavedNote(null), 2500);
     } finally {
       setSavingSupport(false);
@@ -896,7 +888,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <input
                       type="text"
                       readOnly
-                      value={getAppDownloadLink(supportApkUrl)}
+                      value={getAppDownloadLink()}
                       aria-label="Nuuge customer registration and app link"
                       className="w-full px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-tabular text-[var(--text-primary)] truncate"
                     />
@@ -908,7 +900,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <div className="flex flex-wrap gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => copyText('app-dl-link', getAppDownloadLink(supportApkUrl))}
+                        onClick={() => copyText('app-dl-link', getAppDownloadLink())}
                         className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-semibold hover:bg-[var(--accent-hover)] transition-colors"
                       >
                         {copiedId === 'app-dl-link' ? (
@@ -919,7 +911,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         {copiedId === 'app-dl-link' ? 'Link Copied!' : 'Copy Customer Link'}
                       </button>
                       <a
-                        href={`https://wa.me/?text=${encodeURIComponent(buildAppDownloadMessage(supportApkUrl))}`}
+                        href={`https://wa.me/?text=${encodeURIComponent(buildAppDownloadMessage())}`}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--accent-tint)] text-[var(--accent-tint-fg)] text-xs font-semibold"
@@ -928,7 +920,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         WhatsApp
                       </a>
                       <a
-                        href={`mailto:?subject=${encodeURIComponent('Download & Register on Nuuge')}&body=${encodeURIComponent(buildAppDownloadMessage(supportApkUrl))}`}
+                        href={`mailto:?subject=${encodeURIComponent('Download & Register on Nuuge')}&body=${encodeURIComponent(buildAppDownloadMessage())}`}
                         className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--bg-muted)] text-[var(--text-primary)] text-xs font-semibold"
                       >
                         <Mail className="w-3.5 h-3.5" />
@@ -1132,10 +1124,10 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                 <section className="bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-2xl p-5 space-y-3.5">
                   <div>
                     <h2 className="font-display text-base font-bold">
-                      Admin WhatsApp &amp; APK Link
+                      Admin Support WhatsApp
                     </h2>
                     <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                      Lambarka WhatsApp-ka iyo link-ga Android APK (ikhtiyaari) ee macaamiishu ka arkaan bogga diiwaangelinta.
+                      Customers without an Active Key can message your WhatsApp directly.
                     </p>
                   </div>
                   <form onSubmit={handleSaveSupportContact} className="space-y-3">
@@ -1158,24 +1150,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         />
                       </div>
                     </div>
-                    <div>
-                      <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
-                        Android APK Download URL (optional)
-                      </label>
-                      <div className="relative">
-                        <Download className="w-4 h-4 text-[var(--text-muted)] absolute left-3 top-1/2 -translate-y-1/2" />
-                        <input
-                          type="url"
-                          value={supportApkUrl}
-                          onChange={(e) => {
-                            setSupportApkUrl(e.target.value);
-                            setSupportError(null);
-                          }}
-                          placeholder="https://github.com/.../app-debug.apk"
-                          className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)]"
-                        />
-                      </div>
-                    </div>
                     {supportError && <p className="text-xs text-[var(--danger)]">{supportError}</p>}
                     {supportSavedNote && (
                       <p className="text-xs font-medium text-[var(--accent-primary)]">{supportSavedNote}</p>
@@ -1185,7 +1159,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       disabled={savingSupport}
                       className="w-full py-2 rounded-xl bg-[var(--bg-muted)] hover:bg-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)] disabled:opacity-40 transition-colors"
                     >
-                      {savingSupport ? 'Saving...' : 'Save Support & APK Settings'}
+                      {savingSupport ? 'Saving...' : 'Save WhatsApp Number'}
                     </button>
                   </form>
                 </section>

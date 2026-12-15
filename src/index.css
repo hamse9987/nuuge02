@@ -1,0 +1,98 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --bg-canvas: #F7F6F2;
+    --bg-surface: #FFFFFF;
+    --bg-muted: #EFECE5;
+    --border-hairline: #E4E0D7;
+    --text-primary: #111827;
+    --text-muted: #646A73;
+    --accent-primary: #254EDB;
+    --accent-hover: #1D3FC2;
+    --accent-tint: #EBF0FF;
+    --accent-tint-fg: #1937A8;
+    --warn: #D97706;
+    --warn-tint: #FEF3C7;
+    --danger: #DC2626;
+    --danger-tint: #FEE2E2;
+    --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  .dark {
+    --bg-canvas: #0A0E17;
+    --bg-surface: #121826;
+    --bg-muted: #1A2234;
+    --border-hairline: #232D42;
+    --text-primary: #F3F4F6;
+    --text-muted: #94A3B8;
+    --accent-primary: #5B82F6;
+    --accent-hover: #3B82F6;
+    --accent-tint: #172554;
+    --accent-tint-fg: #BFDBFE;
+    --warn: #F59E0B;
+    --warn-tint: #451A03;
+    --danger: #EF4444;
+    --danger-tint: #450A0A;
+  }
+
+  /* AMOLED OLED true-black power-saving surfaces when Eco Mode + Dark Mode are active */
+  .dark.eco-mode {
+    --bg-canvas: #000000;
+    --bg-surface: #090C12;
+    --bg-muted: #111622;
+    --border-hairline: #1C2436;
+  }
+
+  html {
+    font-family: var(--font-sans);
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100vh;
+    min-height: 100dvh;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    overscroll-behavior-y: contain;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
+/* Battery-saver mode: eliminate continuous GPU compositing blur & keyframe loops */
+.eco-mode .eco-no-blur {
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+.eco-mode .animate-pulse {
+  animation: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse {
+    animation: none;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

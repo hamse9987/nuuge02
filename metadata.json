@@ -1,0 +1,6 @@
+{
+  "name": "Nuuge",
+  "description": "Nuuge — Automated eDahab USD exchange buyer for Xawile system customers with a 100 daily buy limit per SIM.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

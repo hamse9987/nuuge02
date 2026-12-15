@@ -1,0 +1,126 @@
+
+name: Build Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Check project files
+        run: |
+          if [ ! -f package.json ]; then
+            echo "ERROR: package.json is missing"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm install --legacy-peer-deps
+
+      - name: Build web app
+        env:
+          NUUGE_ADMIN_PASSWORD: ${{ secrets.NUUGE_ADMIN_PASSWORD || vars.NUUGE_ADMIN_PASSWORD }}
+          VITE_NUUGE_API_BASE: ${{ secrets.VITE_NUUGE_API_BASE || vars.VITE_NUUGE_API_BASE }}
+          VITE_NUUGE_SUPPORT_WHATSAPP: ${{ secrets.VITE_NUUGE_SUPPORT_WHATSAPP || vars.VITE_NUUGE_SUPPORT_WHATSAPP }}
+        run: npm run build
+
+      - name: Detect web build folder
+        run: |
+          if [ -d "dist" ]; then
+            echo "WEB_DIR=dist" >> "$GITHUB_ENV"
+          elif [ -d "build" ]; then
+            echo "WEB_DIR=build" >> "$GITHUB_ENV"
+          else
+            echo "ERROR: No dist or build folder found"
+            exit 1
+          fi
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Capacitor packages
+        run: |
+          npm install @capacitor/core @capacitor/cli @capacitor/android --legacy-peer-deps
+
+      - name: Create Capacitor config if missing
+        run: |
+          if [ ! -f capacitor.config.ts ] && \
+             [ ! -f capacitor.config.json ] && \
+             [ ! -f capacitor.config.js ]; then
+
+            cat > capacitor.config.json <<EOF
+          {
+            "appId": "com.hamse.nuuge",
+            "appName": "Nuuge",
+            "webDir": "$WEB_DIR"
+          }
+          EOF
+
+          fi
+
+      - name: Setup Capacitor Android
+        run: |
+          if [ ! -d android ]; then
+            npx cap add android
+          fi
+
+          npx cap sync android
+          node scripts/configure-android.mjs
+
+      - name: Verify Android project
+        run: |
+          if [ ! -f android/gradlew ]; then
+            echo "ERROR: Android Gradle wrapper is missing"
+            exit 1
+          fi
+
+          if [ ! -f android/app/build.gradle ] && \
+             [ ! -f android/app/build.gradle.kts ]; then
+            echo "ERROR: Android app Gradle file is missing"
+            exit 1
+          fi
+
+      - name: Build APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Verify APK
+        run: |
+          APK_PATH="android/app/build/outputs/apk/debug/app-debug.apk"
+
+          if [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: APK was not generated"
+            exit 1
+          fi
+
+          ls -lh "$APK_PATH"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuuge-apk
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 7

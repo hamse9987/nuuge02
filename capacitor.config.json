@@ -1,0 +1,8 @@
+{
+  "appId": "com.hamse.nuuge",
+  "appName": "Nuuge",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}

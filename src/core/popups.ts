@@ -24,7 +24,7 @@ export const LIMIT_ALERT_SOMALI = 'lambarkan xaddigii wuu gaadhee iska badal';
 
 const STACK_SEPARATOR = /\s*-{6,}\s*/;
 const WHITESPACE = /[\s\u00A0\u2007\u202F]+/g;
-const RUNNING_RE = /ussd code running|running…|running\.\.\.|please wait/;
+const RUNNING_RE = /ussd code running|running…|running\.\.\.|please wait|fadlan sug|sending\.\.\.|dialing/;
 const TIX_RE = /tix\s*:\s*([a-z0-9][a-z0-9.]*[a-z0-9])/i;
 const BOUGHT_RE = /sarrifatay\s+([\d,]+)\s*shilling/i;
 const BALANCE_RE = /hadh\w*gu\s+waa\s+([\d,]+)/i;
@@ -92,7 +92,7 @@ export const POPUP_METADATA: Record<
   },
   [PopupKind.SUCCESS]: {
     label: 'B · Success Receipt',
-    action: 'Count once per Tix → Press Cancel → Keep same exchanger',
+    action: 'Count once per Tix → Press OK → Keep same exchanger',
     tone: 'success',
   },
   [PopupKind.NO_DOLLARS]: {

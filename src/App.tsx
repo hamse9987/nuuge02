@@ -630,6 +630,7 @@ export default function App() {
     sim: SimCard,
     triesSoFar: number,
     statusNote: string,
+    delayMs = 1300,
   ) => {
     clearPendingDial();
     if (!hasNativeAndroidBridge()) {
@@ -647,7 +648,7 @@ export default function App() {
       waitingNextDialRef.current = false;
       if (!loopRef.current.running || loopRef.current.stopping) return;
       dialExchangerAt(exchangerIdx, sim, triesSoFar, statusNote);
-    }, 750);
+    }, delayMs);
   };
 
   const processRealUssdResponse = (rawText: string, explicitKind?: PopupKind) => {
@@ -837,22 +838,23 @@ export default function App() {
         activeSim,
         curLoop.tries,
         `Network / MMI error on ${prettyNumber(num)}. Re-dialing ${exchangeCode(num, curState.amount)}...`,
+        1500,
       );
       return;
     }
 
     setRawUssdResponse('');
-    appendLog('ussd', 'warn', `Unrecognized response on ${prettyNumber(num)} (G). Moving to next exchanger.`);
+    appendLog('ussd', 'warn', `Unrecognized response on ${prettyNumber(num)} (G). Staying on same exchanger.`);
     if (curLoop.stopping) {
       stopLoop('Stopped by user', false);
       return;
     }
-    const nextIdx = (safeIndex + 1) % numbers.length;
     scheduleNextDial(
-      nextIdx,
+      safeIndex,
       activeSim,
       curLoop.tries,
-      `Unknown response. Moving to ${prettyNumber(numbers[nextIdx])}...`,
+      `Unrecognized popup — keeping ${prettyNumber(num)} and re-dialing ${exchangeCode(num, curState.amount)}...`,
+      1400,
     );
   };
 
@@ -1046,6 +1048,20 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-1.5 shrink-0">
+            {loop.running && (
+              <button
+                type="button"
+                disabled={loop.stopping}
+                onClick={handleRequestStop}
+                className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-xl bg-[var(--danger)] text-white text-xs font-bold hover:opacity-90 active:scale-[0.98] disabled:opacity-50 whitespace-nowrap shrink-0"
+              >
+                <Square className="w-3.5 h-3.5 fill-current shrink-0" />
+                <span>{loop.stopping ? 'Stopping...' : 'Stop'}</span>
+                <span className="px-1.5 py-0.5 rounded-md bg-black/25 font-mono-tabular text-[11px] font-extrabold">
+                  {loop.sessionBuys} · {countToday}/{DAILY_LIMIT}
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setState((prev) => ({ ...prev, ecoMode: !prev.ecoMode }))}
@@ -1301,7 +1317,39 @@ export default function App() {
         )}
 
         {/* SECTION 1: OPERATE INSTRUMENT, EXCHANGERS, SETUP & RECENT BUYS */}
-        <section id="section-instrument" className="scroll-mt-20">
+        <section id="section-instrument" className="scroll-mt-20 space-y-4">
+          {/* Top Start / Stop CTA with Live Buy Count */}
+          <button
+            type="button"
+            disabled={loop.stopping || startingBusy}
+            onClick={loop.running ? handleRequestStop : handleStart}
+            className={`w-full h-13 rounded-2xl font-display text-sm sm:text-base font-bold text-white flex items-center justify-center gap-2.5 transition-all active:scale-[0.99] disabled:opacity-50 px-4 ${
+              loop.running
+                ? 'bg-[var(--danger)] hover:opacity-90'
+                : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)]'
+            }`}
+          >
+            {loop.running ? (
+              <>
+                <Square className="w-4 h-4 fill-current shrink-0" />
+                <span>{loop.stopping ? 'Stopping...' : 'Stop buying'}</span>
+                <span className="px-2.5 py-0.5 rounded-lg bg-black/20 font-mono-tabular text-xs font-extrabold">
+                  {loop.sessionBuys} {loop.sessionBuys === 1 ? 'buy' : 'buys'} · {countToday}/{DAILY_LIMIT}
+                </span>
+              </>
+            ) : (
+              <>
+                <Play className="w-4 h-4 fill-current shrink-0" />
+                <span>
+                  {startingBusy ? 'Verifying account...' : 'Start buying'}
+                </span>
+                <span className="px-2.5 py-0.5 rounded-lg bg-black/15 font-mono-tabular text-xs font-bold">
+                  {countToday}/{DAILY_LIMIT}
+                </span>
+              </>
+            )}
+          </button>
+
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <div className="lg:col-span-7 space-y-6">
               <div className="bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-2xl p-6 space-y-6">

@@ -38,6 +38,7 @@ import {
   apiAdminLogin,
   apiAdminOverview,
   apiAdminSaveSupportContact,
+  apiAdminSetUserMaxDevices,
   apiAdminStatus,
   apiAdminUnbindKey,
   apiAdminUnbindUserDevice,
@@ -409,6 +410,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     }
   };
 
+  const updateUserMaxDevices = async (id: string, maxDevices: number) => {
+    if (!adminToken) return;
+    const data = await apiAdminSetUserMaxDevices(adminToken, id, maxDevices);
+    if (data.ok && data.user) {
+      setUsers((prev) => prev.map((u) => (u.id === id ? data.user! : u)));
+      void fetchOverview();
+    }
+  };
+
   const [issuingUserId, setIssuingUserId] = useState<string | null>(null);
   const [userValidityMap, setUserValidityMap] = useState<Record<string, string>>({});
 
@@ -562,14 +572,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               <div>
                 <h1 className="font-display text-lg font-bold">
                   {serverOffline
-                    ? 'Owner Server Required'
+                    ? 'Unlock Admin on Phone'
                     : authStatus && !authStatus.hasEnvPassword && !authStatus.isClaimed
                       ? 'Set Admin Password'
                       : 'Admin Portal Sign In'}
                 </h1>
                 <p className="text-xs text-[var(--text-muted)]">
                   {serverOffline
-                    ? 'Admin access is disabled offline so customers cannot generate keys.'
+                    ? 'Geli Owner Code-kaaga hal mar si password-kaagu uga shaqeeyo mobaylkan offline.'
                     : offlineMode
                       ? 'Offline Owner Mode — sign in with your owner password without internet.'
                       : 'Separated from the user app. Generate Active Keys and control user phone locks.'}
@@ -584,37 +594,6 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
               </div>
             ) : serverOffline ? (
               <div className="space-y-4">
-                <div className="p-3.5 rounded-xl bg-[var(--danger-tint)] text-[var(--danger)] text-xs font-medium leading-relaxed space-y-1.5">
-                  <p>Cannot reach the Nuuge owner server. Connect to your server to sign in as admin.</p>
-                  {offlineReason && (
-                    <p className="text-[11px] opacity-85 font-mono-tabular break-all">
-                      {offlineReason}
-                    </p>
-                  )}
-                </div>
-
-                <div className="flex flex-wrap gap-2">
-                  <button
-                    type="button"
-                    disabled={checkingServer}
-                    onClick={() => fetchAuthStatus()}
-                    className="flex-1 inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-bold hover:bg-[var(--accent-hover)] disabled:opacity-50"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${checkingServer ? 'animate-spin' : ''}`} />
-                    {checkingServer ? 'Checking...' : 'Retry Connection'}
-                  </button>
-                  {typeof window !== 'undefined' && window.self !== window.top && (
-                    <a
-                      href={window.location.href}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center justify-center gap-1.5 py-2.5 px-4 rounded-xl bg-[var(--bg-muted)] text-[var(--text-primary)] text-xs font-semibold hover:bg-[var(--border-hairline)]"
-                    >
-                      Open in New Tab
-                    </a>
-                  )}
-                </div>
-
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -637,29 +616,48 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     }
                     void fetchAuthStatus();
                   }}
-                  className="pt-3 border-t border-[var(--border-hairline)] space-y-2"
+                  className="space-y-2.5"
                 >
-                  <label className="block text-[11px] font-semibold text-[var(--text-primary)]">
-                    Ku fur Mobaylkan adigoon Server u baahnayn (Owner Code)
+                  <label className="block text-xs font-semibold text-[var(--text-primary)]">
+                    Owner Code (hal mar keliya)
                   </label>
                   <p className="text-[11px] text-[var(--text-muted)] leading-relaxed">
-                    Ka soo koobiyee <strong>Phone Admin Code</strong> gudaha Admin-kaaga web-ka, ku dheji halkan hal mar — isla markiiba password-kaaga ayaa mobaylkan ka shaqaynaya offline.
+                    Ka soo koobiyee <strong>Phone APK Admin Code</strong> gudaha Admin-kaaga web-ka, ku dheji halkan — isla markiiba password-kaaga ayaa mobaylkan ka shaqaynaya offline.
                   </p>
                   <div className="flex gap-2">
-                    <input
-                      type="text"
-                      value={pairingInput}
-                      onChange={(e) => {
-                        setPairingInput(e.target.value);
-                        setPairingError(null);
-                      }}
-                      placeholder="NUUGE-OWNER:..."
-                      className="flex-1 px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)]"
-                    />
+                    <div className="relative flex-1">
+                      <input
+                        type="text"
+                        value={pairingInput}
+                        onChange={(e) => {
+                          setPairingInput(e.target.value);
+                          setPairingError(null);
+                        }}
+                        placeholder="NUUGE-OWNER:..."
+                        className="w-full pl-3 pr-14 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)]"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const txt = await navigator.clipboard?.readText?.();
+                            if (txt) {
+                              setPairingInput(txt.trim());
+                              setPairingError(null);
+                            }
+                          } catch {
+                            // Clipboard permission denied
+                          }
+                        }}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-[var(--accent-primary)]"
+                      >
+                        Paste
+                      </button>
+                    </div>
                     <button
                       type="submit"
                       disabled={!pairingInput.trim()}
-                      className="px-3.5 py-2 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-semibold hover:bg-[var(--accent-hover)] disabled:opacity-40"
+                      className="px-4 py-2.5 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-bold hover:bg-[var(--accent-hover)] disabled:opacity-40"
                     >
                       Unlock
                     </button>
@@ -667,19 +665,24 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   {pairingError && <p className="text-xs text-[var(--danger)]">{pairingError}</p>}
                 </form>
 
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const saved = setCustomApiBase(customServerUrl);
-                    setCustomServerUrl(saved);
-                    void fetchAuthStatus();
-                  }}
-                  className="pt-3 border-t border-[var(--border-hairline)] space-y-2"
-                >
-                  <label className="block text-[11px] font-medium text-[var(--text-muted)]">
-                    Ama geli Nuuge Server URL (haddii aad server Deploy garaysay)
-                  </label>
-                  <div className="flex gap-2">
+                <div className="pt-3 border-t border-[var(--border-hairline)] space-y-2">
+                  <div className="text-[11px] text-[var(--text-muted)] leading-relaxed">
+                    Ama ku xidh Server URL haddii aad server deploy garaysay:
+                    {offlineReason && (
+                      <span className="block font-mono-tabular opacity-80 mt-0.5 break-all">
+                        ({offlineReason})
+                      </span>
+                    )}
+                  </div>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const saved = setCustomApiBase(customServerUrl);
+                      setCustomServerUrl(saved);
+                      void fetchAuthStatus();
+                    }}
+                    className="flex gap-2"
+                  >
                     <input
                       type="text"
                       inputMode="url"
@@ -709,8 +712,29 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         Clear
                       </button>
                     )}
+                  </form>
+                  <div className="flex flex-wrap gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={checkingServer}
+                      onClick={() => fetchAuthStatus()}
+                      className="flex-1 inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-[var(--bg-muted)] text-[var(--text-primary)] text-xs font-semibold hover:bg-[var(--border-hairline)] disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${checkingServer ? 'animate-spin' : ''}`} />
+                      {checkingServer ? 'Checking...' : 'Retry Server'}
+                    </button>
+                    {typeof window !== 'undefined' && window.self !== window.top && (
+                      <a
+                        href={window.location.href}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-[var(--bg-muted)] text-[var(--text-primary)] text-xs font-semibold hover:bg-[var(--border-hairline)]"
+                      >
+                        Open in New Tab
+                      </a>
+                    )}
                   </div>
-                </form>
+                </div>
               </div>
             ) : (
               <form
@@ -1030,6 +1054,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                               )}
                               {copiedId === 'owner-pair-code' ? 'Copied' : 'Copy Code'}
                             </button>
+                            <a
+                              href={`https://wa.me/?text=${encodeURIComponent(pairingCode)}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="U dir WhatsApp-kaaga si aad mobile-kaaga ugaga dhejiso"
+                              className="inline-flex items-center gap-1 px-2.5 py-2 rounded-xl bg-[var(--bg-muted)] text-[var(--text-primary)] text-xs font-semibold shrink-0"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                            </a>
                           </div>
                         );
                       }
@@ -1499,9 +1532,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                 <div className="text-xs text-[var(--text-muted)] font-mono-tabular flex flex-wrap items-center gap-2">
                                   <span className="inline-flex items-center gap-1">
                                     <Smartphone className="w-3.5 h-3.5" />
-                                    {u.boundDeviceId
-                                      ? `${u.boundDeviceName || 'Phone'} (${u.boundDeviceId.slice(0, 8)}…)`
-                                      : 'No phone locked'}
+                                    {u.allowedDevices && u.allowedDevices.length > 0
+                                      ? `${u.allowedDevices.map((d) => d.deviceName).join(', ')} (${u.allowedDevices.length}/${u.maxDevices ?? 1} phone${(u.maxDevices ?? 1) > 1 ? 's' : ''})`
+                                      : u.boundDeviceId
+                                        ? `${u.boundDeviceName || 'Phone'} (${u.boundDeviceId.slice(0, 8)}…) · 1/${u.maxDevices ?? 1} phone`
+                                        : `No phone locked (max ${u.maxDevices ?? 1})`}
                                   </span>
                                   {u.phone && <span>· {u.phone}</span>}
                                   <span>· Registered {new Date(u.createdAt).toLocaleDateString()}</span>
@@ -1509,7 +1544,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                               </div>
 
                               <div className="flex flex-wrap items-center gap-1.5">
-                                {u.boundDeviceId && (
+                                <select
+                                  aria-label={`Allowed phones for ${u.email}`}
+                                  value={u.maxDevices ?? 1}
+                                  onChange={(e) => updateUserMaxDevices(u.id, Number(e.target.value))}
+                                  className="px-2 py-1.5 text-xs font-medium rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)]"
+                                >
+                                  <option value={1}>1 Phone only</option>
+                                  <option value={2}>Allow 2 Phones</option>
+                                  <option value={3}>Allow 3 Phones</option>
+                                  <option value={5}>Allow 5 Phones</option>
+                                </select>
+                                {(u.boundDeviceId || (u.allowedDevices && u.allowedDevices.length > 0)) && (
                                   <button
                                     type="button"
                                     onClick={() => resetUserPhoneLock(u.id)}

@@ -44,6 +44,8 @@ export interface UserAccountRecord {
   status: UserStatus;
   boundDeviceId: string | null;
   boundDeviceName: string | null;
+  maxDevices?: number;
+  allowedDevices?: BoundDevice[];
   activeKeyCode: string | null;
   createdAt: number;
   lastLoginAt: number;
@@ -329,10 +331,38 @@ function evaluateUserActivation(store: KeyStoreData, user: UserAccountRecord) {
   };
 }
 
+function normalizePhoneDigits(phone: string | undefined): string {
+  return (phone ?? '').replace(/\D/g, '');
+}
+
+function getUserMaxDevices(user: UserAccountRecord): number {
+  const n = Number(user.maxDevices ?? 1);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.min(10, Math.floor(n));
+}
+
+function getUserAllowedDevices(user: UserAccountRecord): BoundDevice[] {
+  if (Array.isArray(user.allowedDevices) && user.allowedDevices.length > 0) {
+    return user.allowedDevices;
+  }
+  if (user.boundDeviceId) {
+    return [
+      {
+        deviceId: user.boundDeviceId,
+        deviceName: user.boundDeviceName || 'Mobile Phone',
+        activatedAt: user.createdAt,
+        lastSeenAt: user.lastLoginAt || user.createdAt,
+      },
+    ];
+  }
+  return [];
+}
+
 function publicUserShape(user: UserAccountRecord, keys: ActivationKeyRecord[] = []) {
   const issuedKey = keys.find(
     (k) => k.assignedEmail === user.email && k.status !== 'revoked',
   );
+  const allowedDevices = getUserAllowedDevices(user);
   return {
     id: user.id,
     email: user.email,
@@ -341,6 +371,8 @@ function publicUserShape(user: UserAccountRecord, keys: ActivationKeyRecord[] = 
     status: user.status,
     boundDeviceId: user.boundDeviceId,
     boundDeviceName: user.boundDeviceName,
+    maxDevices: getUserMaxDevices(user),
+    allowedDevices,
     activeKeyCode: user.activeKeyCode,
     issuedKeyCode: issuedKey?.keyCode ?? null,
     createdAt: user.createdAt,
@@ -415,7 +447,10 @@ async function startServer() {
 
     let valid = false;
     if (envPass.length > 0) {
-      valid = verifyConstantTimeString(password, envPass);
+      const trimmed = password.trim();
+      valid =
+        verifyConstantTimeString(password, envPass) ||
+        (trimmed !== password && verifyConstantTimeString(trimmed, envPass));
     } else if (store.adminPasswordHash) {
       valid = verifyPasswordHash(password, store.adminPasswordHash);
     } else {
@@ -630,8 +665,49 @@ async function startServer() {
     }
     user.boundDeviceId = null;
     user.boundDeviceName = null;
+    user.allowedDevices = [];
+    for (const k of store.keys) {
+      if (k.assignedEmail === user.email && k.status !== 'revoked') {
+        k.boundDevices = [];
+      }
+    }
     writeStore(store);
-    res.json({ user: publicUserShape(user) });
+    res.json({ user: publicUserShape(user, store.keys) });
+  });
+
+  app.post('/api/admin/users/:id/max-devices', requireAdmin, (req, res) => {
+    const id = sanitizeText(req.params.id, 64);
+    const rawMax = Number(req.body?.maxDevices ?? 1);
+    if (!Number.isFinite(rawMax) || rawMax < 1 || rawMax > 10) {
+      res.status(400).json({ error: 'Allowed phones must be between 1 and 10.' });
+      return;
+    }
+    const maxDevices = Math.floor(rawMax);
+    const store = readStore();
+    const user = store.users.find((u) => u.id === id);
+    if (!user) {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    user.maxDevices = maxDevices;
+    const currentDevices = getUserAllowedDevices(user);
+    if (currentDevices.length > maxDevices) {
+      user.allowedDevices = currentDevices.slice(0, maxDevices);
+      user.boundDeviceId = user.allowedDevices[0]?.deviceId ?? null;
+      user.boundDeviceName = user.allowedDevices[0]?.deviceName ?? null;
+    } else {
+      user.allowedDevices = currentDevices;
+    }
+    for (const k of store.keys) {
+      if (k.assignedEmail === user.email && k.status !== 'revoked') {
+        k.maxDevices = maxDevices;
+        if (k.boundDevices.length > maxDevices) {
+          k.boundDevices = k.boundDevices.slice(0, maxDevices);
+        }
+      }
+    }
+    writeStore(store);
+    res.json({ user: publicUserShape(user, store.keys) });
   });
 
   app.post('/api/admin/users/:id/issue-key', requireAdmin, (req, res) => {
@@ -672,7 +748,7 @@ async function startServer() {
       recipientName: user.fullName?.trim() || user.email,
       recipientContact: user.phone?.trim() || user.email,
       status: 'unused',
-      maxDevices: 1,
+      maxDevices: getUserMaxDevices(user),
       boundDevices: [],
       assignedEmail: user.email,
       createdAt: Date.now(),
@@ -727,7 +803,7 @@ async function startServer() {
         recipientName: user.fullName?.trim() || user.email,
         recipientContact: user.phone?.trim() || user.email,
         status: 'active',
-        maxDevices: 1,
+        maxDevices: getUserMaxDevices(user),
         boundDevices: [],
         assignedEmail: user.email,
         createdAt: Date.now(),
@@ -798,6 +874,25 @@ async function startServer() {
       res.status(409).json({ error: 'An account with this email already exists. Sign in instead.' });
       return;
     }
+    const cleanPhoneDigits = normalizePhoneDigits(phone);
+    if (
+      cleanPhoneDigits.length >= 6 &&
+      store.users.some((u) => normalizePhoneDigits(u.phone) === cleanPhoneDigits)
+    ) {
+      res.status(409).json({
+        error: 'This phone number is already registered to another account. Only one email and one phone are allowed.',
+      });
+      return;
+    }
+    const deviceOwner = store.users.find((u) =>
+      getUserAllowedDevices(u).some((d) => d.deviceId === deviceId),
+    );
+    if (deviceOwner) {
+      res.status(403).json({
+        error: 'This phone is already registered to another account. Only one email per phone is allowed unless reset by admin.',
+      });
+      return;
+    }
 
     const now = Date.now();
     const newUser: UserAccountRecord = {
@@ -809,6 +904,15 @@ async function startServer() {
       status: 'active',
       boundDeviceId: deviceId,
       boundDeviceName: deviceName,
+      maxDevices: 1,
+      allowedDevices: [
+        {
+          deviceId,
+          deviceName,
+          activatedAt: now,
+          lastSeenAt: now,
+        },
+      ],
       activeKeyCode: null,
       createdAt: now,
       lastLoginAt: now,
@@ -858,20 +962,51 @@ async function startServer() {
       return;
     }
 
-    // Strict One Email = One Phone Enforcement
-    if (user.boundDeviceId && user.boundDeviceId !== deviceId) {
+    // Strict One Email = One Phone Enforcement (multi-phone only if Admin explicitly increased maxDevices)
+    const now = Date.now();
+    const maxAllowed = getUserMaxDevices(user);
+    const allowedDevices = [...getUserAllowedDevices(user)];
+    const existingDevice = allowedDevices.find((d) => d.deviceId === deviceId);
+    if (existingDevice) {
+      existingDevice.lastSeenAt = now;
+      existingDevice.deviceName = deviceName;
+      user.allowedDevices = allowedDevices;
+      if (!user.boundDeviceId) {
+        user.boundDeviceId = deviceId;
+        user.boundDeviceName = deviceName;
+      }
+    } else if (allowedDevices.length < maxAllowed) {
+      const otherAccountOnDevice = store.users.find(
+        (u) => u.id !== user.id && getUserAllowedDevices(u).some((d) => d.deviceId === deviceId),
+      );
+      if (otherAccountOnDevice) {
+        res.status(403).json({
+          code: 'OTHER_DEVICE',
+          error: 'This phone is already bound to another email. Only one email per phone is allowed.',
+        });
+        return;
+      }
+      allowedDevices.push({
+        deviceId,
+        deviceName,
+        activatedAt: now,
+        lastSeenAt: now,
+      });
+      user.allowedDevices = allowedDevices;
+      if (!user.boundDeviceId) {
+        user.boundDeviceId = deviceId;
+        user.boundDeviceName = deviceName;
+      }
+    } else {
+      const primaryName = allowedDevices[0]?.deviceName || user.boundDeviceName || 'registered device';
       res.status(403).json({
         code: 'OTHER_DEVICE',
-        error: `This email is locked to another phone (${user.boundDeviceName || 'registered device'}). Ask admin to reset phone lock before using a new phone.`,
+        error: `This account is locked to ${maxAllowed === 1 ? '1 phone only' : `${maxAllowed} phones`} (${primaryName}). Only the Admin can allow extra phones.`,
       });
       return;
     }
 
-    if (!user.boundDeviceId) {
-      user.boundDeviceId = deviceId;
-      user.boundDeviceName = deviceName;
-    }
-    user.lastLoginAt = Date.now();
+    user.lastLoginAt = now;
     writeStore(store);
 
     const activationEval = evaluateUserActivation(store, user);
@@ -898,7 +1033,8 @@ async function startServer() {
       res.status(403).json({ error: `Account is ${user.status}.` });
       return;
     }
-    if (!user.boundDeviceId || user.boundDeviceId !== auth.deviceId) {
+    const allowedDevices = getUserAllowedDevices(user);
+    if (!allowedDevices.some((d) => d.deviceId === auth.deviceId)) {
       res.status(403).json({
         code: 'OTHER_DEVICE',
         error: 'Phone lock changed or reset by administrator. Please sign in again.',
@@ -931,7 +1067,7 @@ async function startServer() {
       res.status(403).json({ error: 'Account is not authorized.' });
       return;
     }
-    if (user.boundDeviceId !== auth.deviceId) {
+    if (!getUserAllowedDevices(user).some((d) => d.deviceId === auth.deviceId)) {
       res.status(403).json({ error: 'This email is locked to another phone.' });
       return;
     }
@@ -961,14 +1097,15 @@ async function startServer() {
     }
 
     const now = Date.now();
+    const effectiveMaxDevices = Math.max(record.maxDevices, getUserMaxDevices(user));
     const existingDevice = record.boundDevices.find((d) => d.deviceId === auth.deviceId);
     if (existingDevice) {
       existingDevice.lastSeenAt = now;
       existingDevice.deviceName = deviceName;
     } else {
-      if (record.boundDevices.length >= record.maxDevices) {
+      if (record.boundDevices.length >= effectiveMaxDevices) {
         res.status(403).json({
-          error: `This Active Key has reached its ${record.maxDevices} device limit.`,
+          error: `This Active Key is limited to ${effectiveMaxDevices} phone(s). Ask Admin to allow another phone.`,
         });
         return;
       }
@@ -980,10 +1117,11 @@ async function startServer() {
       });
     }
 
+    record.maxDevices = effectiveMaxDevices;
     record.status = 'active';
     record.assignedEmail = user.email;
     user.activeKeyCode = record.keyCode;
-    user.boundDeviceName = deviceName;
+    if (!user.boundDeviceName) user.boundDeviceName = deviceName;
     writeStore(store);
 
     res.json({
@@ -1046,14 +1184,112 @@ async function startServer() {
     }
 
     const now = Date.now();
+    const targetEmail =
+      record.assignedEmail?.trim().toLowerCase() ||
+      (rawEmail && isValidEmail(rawEmail) ? rawEmail : '') ||
+      `key-${deviceId.slice(0, 8).toLowerCase()}@device.nuuge`;
+
+    let user = store.users.find((u) => u.email === targetEmail);
+    const maxAllowed = user ? getUserMaxDevices(user) : record.maxDevices;
+    const effectiveMaxDevices = Math.max(record.maxDevices, maxAllowed);
+
+    if (user) {
+      if (user.status === 'revoked') {
+        res.status(403).json({ error: 'This account has been revoked by the administrator.' });
+        return;
+      }
+      if (user.status === 'suspended') {
+        res.status(403).json({ error: 'This account is suspended. Contact your administrator.' });
+        return;
+      }
+      const allowedDevices = [...getUserAllowedDevices(user)];
+      const existingUserDevice = allowedDevices.find((d) => d.deviceId === deviceId);
+      if (existingUserDevice) {
+        existingUserDevice.lastSeenAt = now;
+        existingUserDevice.deviceName = deviceName;
+      } else if (allowedDevices.length < effectiveMaxDevices) {
+        const otherAccountOnDevice = store.users.find(
+          (u) => u.id !== user!.id && getUserAllowedDevices(u).some((d) => d.deviceId === deviceId),
+        );
+        if (otherAccountOnDevice) {
+          res.status(403).json({
+            error: 'This phone is already locked to another email account.',
+          });
+          return;
+        }
+        allowedDevices.push({
+          deviceId,
+          deviceName,
+          activatedAt: now,
+          lastSeenAt: now,
+        });
+      } else {
+        res.status(403).json({
+          error: `This key is locked to ${effectiveMaxDevices === 1 ? '1 phone only' : `${effectiveMaxDevices} phones`} (${user.boundDeviceName || allowedDevices[0]?.deviceName || 'registered device'}). Only Admin can allow another phone.`,
+        });
+        return;
+      }
+      user.allowedDevices = allowedDevices;
+      if (fullName && !user.fullName) user.fullName = fullName;
+      if (phone && !user.phone) user.phone = phone;
+      if (!user.boundDeviceId) {
+        user.boundDeviceId = deviceId;
+        user.boundDeviceName = deviceName;
+      }
+      user.lastLoginAt = now;
+    } else {
+      const otherAccountOnDevice = store.users.find((u) =>
+        getUserAllowedDevices(u).some((d) => d.deviceId === deviceId),
+      );
+      if (otherAccountOnDevice) {
+        res.status(403).json({
+          error: 'This phone is already registered to another email account.',
+        });
+        return;
+      }
+      const cleanPhoneDigits = normalizePhoneDigits(phone);
+      if (
+        cleanPhoneDigits.length >= 6 &&
+        store.users.some((u) => normalizePhoneDigits(u.phone) === cleanPhoneDigits)
+      ) {
+        res.status(409).json({
+          error: 'This phone number is already registered to another account.',
+        });
+        return;
+      }
+      user = {
+        id: crypto.randomUUID(),
+        email: targetEmail,
+        fullName: fullName || record.recipientName || deviceName,
+        phone: phone || record.recipientContact || '',
+        passwordHash: '',
+        status: 'active',
+        boundDeviceId: deviceId,
+        boundDeviceName: deviceName,
+        maxDevices: effectiveMaxDevices,
+        allowedDevices: [
+          {
+            deviceId,
+            deviceName,
+            activatedAt: now,
+            lastSeenAt: now,
+          },
+        ],
+        activeKeyCode: record.keyCode,
+        createdAt: now,
+        lastLoginAt: now,
+      };
+      store.users.unshift(user);
+    }
+
     const existingDevice = record.boundDevices.find((d) => d.deviceId === deviceId);
     if (existingDevice) {
       existingDevice.lastSeenAt = now;
       existingDevice.deviceName = deviceName;
     } else {
-      if (record.boundDevices.length >= record.maxDevices) {
+      if (record.boundDevices.length >= effectiveMaxDevices) {
         res.status(403).json({
-          error: `This Active Key is already locked to another phone (${record.maxDevices} device limit).`,
+          error: `This Active Key is already locked to ${effectiveMaxDevices} phone(s). Only Admin can allow another phone.`,
         });
         return;
       }
@@ -1065,49 +1301,7 @@ async function startServer() {
       });
     }
 
-    const targetEmail =
-      record.assignedEmail?.trim().toLowerCase() ||
-      (rawEmail && isValidEmail(rawEmail) ? rawEmail : '') ||
-      `key-${deviceId.slice(0, 8).toLowerCase()}@device.nuuge`;
-
-    let user = store.users.find((u) => u.email === targetEmail);
-    if (user) {
-      if (user.status === 'revoked') {
-        res.status(403).json({ error: 'This account has been revoked by the administrator.' });
-        return;
-      }
-      if (user.status === 'suspended') {
-        res.status(403).json({ error: 'This account is suspended. Contact your administrator.' });
-        return;
-      }
-      if (user.boundDeviceId && user.boundDeviceId !== deviceId) {
-        res.status(403).json({
-          error: `This key is locked to another phone (${user.boundDeviceName || 'registered device'}).`,
-        });
-        return;
-      }
-      if (fullName && !user.fullName) user.fullName = fullName;
-      if (phone && !user.phone) user.phone = phone;
-      user.boundDeviceId = deviceId;
-      user.boundDeviceName = deviceName;
-      user.lastLoginAt = now;
-    } else {
-      user = {
-        id: crypto.randomUUID(),
-        email: targetEmail,
-        fullName: fullName || record.recipientName || deviceName,
-        phone: phone || record.recipientContact || '',
-        passwordHash: '',
-        status: 'active',
-        boundDeviceId: deviceId,
-        boundDeviceName: deviceName,
-        activeKeyCode: record.keyCode,
-        createdAt: now,
-        lastLoginAt: now,
-      };
-      store.users.unshift(user);
-    }
-
+    record.maxDevices = effectiveMaxDevices;
     record.status = 'active';
     if (!record.assignedEmail) {
       record.assignedEmail = user.email;

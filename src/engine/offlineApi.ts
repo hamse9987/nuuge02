@@ -38,6 +38,8 @@ export interface AdminUserRecord {
   status: UserStatus;
   boundDeviceId: string | null;
   boundDeviceName: string | null;
+  maxDevices?: number;
+  allowedDevices?: BoundDevice[];
   activeKeyCode: string | null;
   issuedKeyCode: string | null;
   createdAt: number;
@@ -89,6 +91,8 @@ interface LocalUserProfileEntry {
   status?: UserStatus;
   boundDeviceId: string | null;
   boundDeviceName: string | null;
+  maxDevices?: number;
+  allowedDevices?: BoundDevice[];
   activeKeyCode?: string | null;
   createdAt: number;
   lastLoginAt?: number;
@@ -348,6 +352,39 @@ function generateLocalKeyCode(validDays: number | null, existing: ActivationKeyR
   return keyCode;
 }
 
+function normalizePhoneDigits(phone: string | undefined): string {
+  return (phone ?? '').replace(/\D/g, '');
+}
+
+function getLocalUserMaxDevices(u: { maxDevices?: number }): number {
+  const n = Number(u.maxDevices ?? 1);
+  if (!Number.isFinite(n) || n < 1) return 1;
+  return Math.min(10, Math.floor(n));
+}
+
+function getLocalUserAllowedDevices(u: {
+  allowedDevices?: BoundDevice[];
+  boundDeviceId: string | null;
+  boundDeviceName: string | null;
+  createdAt: number;
+  lastLoginAt?: number;
+}): BoundDevice[] {
+  if (Array.isArray(u.allowedDevices) && u.allowedDevices.length > 0) {
+    return u.allowedDevices;
+  }
+  if (u.boundDeviceId) {
+    return [
+      {
+        deviceId: u.boundDeviceId,
+        deviceName: u.boundDeviceName || 'Mobile Phone',
+        activatedAt: u.createdAt,
+        lastSeenAt: u.lastLoginAt ?? u.createdAt,
+      },
+    ];
+  }
+  return [];
+}
+
 function localUsersToAdminRecords(
   users: LocalUserProfileEntry[],
   keys: ActivationKeyRecord[],
@@ -364,6 +401,8 @@ function localUsersToAdminRecords(
         status: u.status ?? 'active',
         boundDeviceId: u.boundDeviceId,
         boundDeviceName: u.boundDeviceName,
+        maxDevices: getLocalUserMaxDevices(u),
+        allowedDevices: getLocalUserAllowedDevices(u),
         activeKeyCode: u.activeKeyCode ?? null,
         issuedKeyCode: issued?.keyCode ?? null,
         createdAt: u.createdAt,
@@ -636,15 +675,43 @@ export async function apiUserRegister(input: {
   if (localUsers.some((u) => u.email === email)) {
     return { ok: false, error: 'An account with this email already exists on this phone. Sign in instead.' };
   }
+  const cleanPhoneDigits = normalizePhoneDigits(phone);
+  if (
+    cleanPhoneDigits.length >= 6 &&
+    localUsers.some((u) => normalizePhoneDigits(u.phone) === cleanPhoneDigits)
+  ) {
+    return {
+      ok: false,
+      error: 'This phone number is already registered. Only one email and one phone are allowed.',
+    };
+  }
+  if (localUsers.some((u) => getLocalUserAllowedDevices(u).some((d) => d.deviceId === input.deviceId))) {
+    return {
+      ok: false,
+      error: 'This phone is already locked to another account. Only one email per phone is allowed.',
+    };
+  }
+  const now = Date.now();
   const entry: LocalUserProfileEntry = {
     id: makeUuid(),
     email,
     fullName,
     phone,
     passwordHash: await hashLocalPassword(input.password),
+    status: 'active',
     boundDeviceId: input.deviceId,
     boundDeviceName: deviceName,
-    createdAt: Date.now(),
+    maxDevices: 1,
+    allowedDevices: [
+      {
+        deviceId: input.deviceId,
+        deviceName,
+        activatedAt: now,
+        lastSeenAt: now,
+      },
+    ],
+    createdAt: now,
+    lastLoginAt: now,
   };
   localUsers.unshift(entry);
   writeLocalUsers(localUsers);
@@ -726,6 +793,35 @@ export async function apiUserLogin(input: {
   if (!found || !(await verifyLocalPassword(input.password, found.passwordHash))) {
     return { ok: false, error: 'Incorrect email or password.' };
   }
+  if (found.status === 'revoked') {
+    return { ok: false, error: 'This account has been revoked by the administrator.' };
+  }
+  if (found.status === 'suspended') {
+    return { ok: false, error: 'This account is suspended. Contact your administrator.' };
+  }
+  const allowedDevices = [...getLocalUserAllowedDevices(found)];
+  const maxAllowed = getLocalUserMaxDevices(found);
+  const existingDevice = allowedDevices.find((d) => d.deviceId === input.deviceId);
+  if (!existingDevice) {
+    if (allowedDevices.length >= maxAllowed) {
+      return {
+        ok: false,
+        error: `This account is locked to ${maxAllowed === 1 ? '1 phone only' : `${maxAllowed} phones`}. Only Admin can allow another phone.`,
+      };
+    }
+    allowedDevices.push({
+      deviceId: input.deviceId,
+      deviceName,
+      activatedAt: Date.now(),
+      lastSeenAt: Date.now(),
+    });
+    found.allowedDevices = allowedDevices;
+    if (!found.boundDeviceId) {
+      found.boundDeviceId = input.deviceId;
+      found.boundDeviceName = deviceName;
+    }
+    writeLocalUsers(localUsers);
+  }
   return {
     ok: true,
     token: `local-user:${found.id}:${input.deviceId}`,
@@ -734,10 +830,10 @@ export async function apiUserLogin(input: {
       email: found.email,
       fullName: found.fullName,
       phone: found.phone,
-      status: 'active',
+      status: found.status ?? 'active',
       boundDeviceId: found.boundDeviceId,
       boundDeviceName: found.boundDeviceName,
-      activeKeyCode: null,
+      activeKeyCode: found.activeKeyCode ?? null,
     },
     activated: false,
     activation: null,
@@ -1535,8 +1631,69 @@ export async function apiAdminUnbindUserDevice(
   if (!target) return { ok: false };
   target.boundDeviceId = null;
   target.boundDeviceName = null;
+  target.allowedDevices = [];
   writeLocalUsers(users);
-  return { ok: true, user: localUsersToAdminRecords([target], readLocalKeys())[0] };
+  const keys = readLocalKeys();
+  for (const k of keys) {
+    if (k.assignedEmail === target.email && k.status !== 'revoked') {
+      k.boundDevices = [];
+    }
+  }
+  writeLocalKeys(keys);
+  return { ok: true, user: localUsersToAdminRecords([target], keys)[0] };
+}
+
+export async function apiAdminSetUserMaxDevices(
+  adminToken: string,
+  id: string,
+  maxDevices: number,
+): Promise<{ ok: boolean; user?: AdminUserRecord }> {
+  const cleanMax = Math.max(1, Math.min(10, Math.floor(maxDevices)));
+  if (!adminToken.startsWith('local-admin:')) {
+    try {
+      const { res, data } = await fetchJsonOrThrowUnreachable<{ user?: AdminUserRecord }>(
+        `/api/admin/users/${encodeURIComponent(id)}/max-devices`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${adminToken}`,
+          },
+          body: JSON.stringify({ maxDevices: cleanMax }),
+        },
+      );
+      if (res.ok && data.user) return { ok: true, user: data.user };
+      if (!res.ok) return { ok: false };
+    } catch (err) {
+      if (!(err instanceof ServerUnreachableError)) return { ok: false };
+    }
+  }
+
+  const users = readLocalUsers();
+  const target = users.find((u) => u.id === id);
+  if (!target) return { ok: false };
+  target.maxDevices = cleanMax;
+  const currentDevices = getLocalUserAllowedDevices(target);
+  if (currentDevices.length > cleanMax) {
+    target.allowedDevices = currentDevices.slice(0, cleanMax);
+    target.boundDeviceId = target.allowedDevices[0]?.deviceId ?? null;
+    target.boundDeviceName = target.allowedDevices[0]?.deviceName ?? null;
+  } else {
+    target.allowedDevices = currentDevices;
+  }
+  writeLocalUsers(users);
+
+  const keys = readLocalKeys();
+  for (const k of keys) {
+    if (k.assignedEmail === target.email && k.status !== 'revoked') {
+      k.maxDevices = cleanMax;
+      if (k.boundDevices.length > cleanMax) {
+        k.boundDevices = k.boundDevices.slice(0, cleanMax);
+      }
+    }
+  }
+  writeLocalKeys(keys);
+  return { ok: true, user: localUsersToAdminRecords([target], keys)[0] };
 }
 
 export async function apiAdminIssueKeyForUser(
@@ -1575,7 +1732,7 @@ export async function apiAdminIssueKeyForUser(
     recipientName: user.fullName?.trim() || user.email,
     recipientContact: user.phone?.trim() || user.email,
     status: 'unused',
-    maxDevices: 1,
+    maxDevices: getLocalUserMaxDevices(user),
     boundDevices: [],
     assignedEmail: user.email,
     createdAt: Date.now(),

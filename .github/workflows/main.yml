@@ -8,7 +8,7 @@ on:
       - main
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -124,3 +124,15 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
+
+      - name: Publish Public APK Release
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk Nuuge.apk
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest Nuuge.apk --clobber
+          else
+            gh release create latest Nuuge.apk --title "Nuuge Android APK" --notes "Latest Nuuge Android APK build"
+          fi

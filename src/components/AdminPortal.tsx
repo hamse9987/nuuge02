@@ -44,6 +44,7 @@ import {
   apiAdminUpdateKey,
   apiAdminUpdateUserStatus,
   cacheOwnerPasswordForPairing,
+  DEFAULT_APK_URL,
   exportOwnerPairingCode,
   getApiBase,
   getCustomApiBase,
@@ -71,9 +72,28 @@ function getPublicAppOrigin(): string {
   return '';
 }
 
-function getAppDownloadLink(): string {
+function getOriginKind(origin: string): 'local' | 'dev-preview' | 'public' {
+  const lower = origin.toLowerCase();
+  if (
+    !lower ||
+    lower.startsWith('file:') ||
+    lower.startsWith('capacitor:') ||
+    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(lower)
+  ) {
+    return 'local';
+  }
+  if (lower.includes('ais-dev-')) {
+    return 'dev-preview';
+  }
+  return 'public';
+}
+
+function getAppDownloadLink(apkUrl?: string): string {
   const origin = getPublicAppOrigin();
-  return `${origin}/?register=1`;
+  if (getOriginKind(origin) === 'public') {
+    return `${origin}/?register=1`;
+  }
+  return (apkUrl && apkUrl.trim()) || DEFAULT_APK_URL;
 }
 
 function getAdminPortalLink(): string {
@@ -82,22 +102,36 @@ function getAdminPortalLink(): string {
 }
 
 function buildAppDownloadMessage(apkUrl?: string): string {
-  const appUrl = getAppDownloadLink();
-  const lines = [
-    'Fur Nuuge Mobile oo iska diiwaangeli:',
-    appUrl,
-  ];
-  if (apkUrl) {
-    lines.push('', 'Haddii aad rabto Android APK toos ah:', apkUrl);
+  const origin = getPublicAppOrigin();
+  const originKind = getOriginKind(origin);
+  const effectiveApk = (apkUrl && apkUrl.trim()) || DEFAULT_APK_URL;
+  const appUrl = getAppDownloadLink(effectiveApk);
+  const lines: string[] = [];
+
+  if (originKind === 'public') {
+    lines.push('Fur Nuuge Mobile oo iska diiwaangeli:', appUrl);
+    if (effectiveApk) {
+      lines.push('', 'Haddii aad rabto Android APK toos ah:', effectiveApk);
+    }
+  } else {
+    lines.push('Soo deji oo ku shub Nuuge Android APK:', effectiveApk);
   }
-  lines.push('', 'Buuxi magacaaga, email-kaaga, lambarkaaga iyo furaha sirta ah si Admin-ku kuugu furo Active Key.');
+
+  lines.push(
+    '',
+    'Markaad ku shubto app-ka, buuxi xogtaada ka dibna taabo Send via WhatsApp si Admin-ku kuugu soo diro Active Key.',
+  );
   return lines.join('\n');
 }
 
 function buildSendMessage(key: ActivationKeyRecord): string {
   const origin = getPublicAppOrigin();
-  const activateLink = `${origin}/?activate=${encodeURIComponent(key.keyCode)}`;
-  return `Nuuge Active Key for ${key.recipientName}: ${key.keyCode}\nSign in with your email & password, then enter this key or open: ${activateLink}`;
+  const originKind = getOriginKind(origin);
+  if (originKind === 'public') {
+    const activateLink = `${origin}/?activate=${encodeURIComponent(key.keyCode)}`;
+    return `Nuuge Active Key for ${key.recipientName}: ${key.keyCode}\nSign in with your email & password, then enter this key or open: ${activateLink}`;
+  }
+  return `Nuuge Active Key for ${key.recipientName}: ${key.keyCode}\nGeli furahan (Active Key) gudaha app-ka Nuuge si uu kuugu furmo.`;
 }
 
 function sanitizeContactDigits(contact: string): string {
@@ -152,6 +186,11 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [pairingConfirmErr, setPairingConfirmErr] = useState<string | null>(null);
   const [reqImportInput, setReqImportInput] = useState('');
   const [reqImportFeedback, setReqImportFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [serverConnectBusy, setServerConnectBusy] = useState(false);
+  const [serverConnectFeedback, setServerConnectFeedback] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -816,14 +855,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <input
                       type="text"
                       readOnly
-                      value={getAppDownloadLink()}
+                      value={getAppDownloadLink(supportApkUrl)}
                       aria-label="Nuuge customer registration and app link"
                       className="w-full px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-tabular text-[var(--text-primary)] truncate"
                     />
+                    {getOriginKind(getPublicAppOrigin()) !== 'public' && (
+                      <p className="text-[11px] text-[var(--text-muted)] bg-[var(--bg-muted)] px-3 py-2 rounded-xl leading-relaxed">
+                        Link-gan waa midka APK-ga offline-ka ah. Qofku wuu soo dejisan karaa kuna shuban karaa mobile-kiisa, ka dibna fariinta diiwaangelinta (<code className="font-mono-tabular">NUUGE-REQ:...</code>) ayuu WhatsApp kuugu soo dirayaa.
+                      </p>
+                    )}
                     <div className="flex flex-wrap gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => copyText('app-dl-link', getAppDownloadLink())}
+                        onClick={() => copyText('app-dl-link', getAppDownloadLink(supportApkUrl))}
                         className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-semibold hover:bg-[var(--accent-hover)] transition-colors"
                       >
                         {copiedId === 'app-dl-link' ? (
@@ -851,6 +895,81 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       </a>
                     </div>
                   </div>
+
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      setServerConnectBusy(true);
+                      setServerConnectFeedback(null);
+                      try {
+                        const saved = setCustomApiBase(customServerUrl);
+                        setCustomServerUrl(saved);
+                        if (!saved) {
+                          setServerConnectFeedback({
+                            ok: true,
+                            text: 'Server URL waa la nadiifiyay (Offline Mode).',
+                          });
+                          void fetchAuthStatus();
+                          return;
+                        }
+                        const statusRes = await apiAdminStatus(null);
+                        if (statusRes.offline || statusRes.offlineMode) {
+                          setServerConnectFeedback({
+                            ok: false,
+                            text: `Server-ka lama gaadhi karo (${statusRes.offlineReason || '404 / Offline'}). Hubi inaad Deploy garaysay app-ka oo URL-ku sax yahay.`,
+                          });
+                          return;
+                        }
+                        setServerConnectFeedback({
+                          ok: true,
+                          text: 'Waa lagu xidhay server-ka! Hadda Customer Link-gaagu wuxuu ka shaqaynayaa mobile kasta.',
+                        });
+                        if (adminToken?.startsWith('local-admin:')) {
+                          onSetAdminToken(null);
+                        } else {
+                          void fetchAuthStatus();
+                        }
+                      } finally {
+                        setServerConnectBusy(false);
+                      }
+                    }}
+                    className="pt-3 border-t border-[var(--border-hairline)] space-y-1.5"
+                  >
+                    <label className="block text-[11px] font-semibold text-[var(--text-muted)]">
+                      Public Server URL (si dadka kale toos kuugu soo dhacaan)
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        inputMode="url"
+                        autoCapitalize="none"
+                        autoCorrect="off"
+                        value={customServerUrl}
+                        onChange={(e) => {
+                          setCustomServerUrl(e.target.value);
+                          setServerConnectFeedback(null);
+                        }}
+                        placeholder="https://your-deployed-app.run.app"
+                        className="flex-1 px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)]"
+                      />
+                      <button
+                        type="submit"
+                        disabled={serverConnectBusy}
+                        className="px-3 py-2 rounded-xl bg-[var(--bg-muted)] hover:bg-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)] shrink-0 disabled:opacity-50"
+                      >
+                        {serverConnectBusy ? 'Checking...' : 'Connect'}
+                      </button>
+                    </div>
+                    {serverConnectFeedback && (
+                      <p
+                        className={`text-[11px] leading-relaxed ${
+                          serverConnectFeedback.ok ? 'text-[var(--accent-primary)]' : 'text-[var(--danger)]'
+                        }`}
+                      >
+                        {serverConnectFeedback.text}
+                      </p>
+                    )}
+                  </form>
 
                   <div className="pt-3 border-t border-[var(--border-hairline)] space-y-1.5">
                     <label className="block text-[11px] font-semibold text-[var(--text-muted)]">

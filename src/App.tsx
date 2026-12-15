@@ -43,6 +43,7 @@ import {
   apiUserVerifyMe,
   loadOfflineSession,
   saveOfflineSession,
+  setCustomApiBase,
 } from './engine/offlineApi';
 import {
   hasNativeAndroidBridge,
@@ -252,12 +253,22 @@ export default function App() {
     syncAndroidDeviceState();
 
     const params = new URLSearchParams(window.location.search);
+    const serverParam = params.get('server') || params.get('api');
+    if (serverParam) {
+      setCustomApiBase(serverParam);
+    }
     const inviteKey = params.get('activate');
     if (inviteKey) {
       setPrefillActivationKey(inviteKey.trim().toUpperCase());
+    }
+    if (serverParam || inviteKey) {
       try {
         if (window.location.protocol !== 'file:') {
-          window.history.replaceState({}, '', window.location.pathname);
+          params.delete('server');
+          params.delete('api');
+          params.delete('activate');
+          const qs = params.toString();
+          window.history.replaceState({}, '', `${window.location.pathname}${qs ? `?${qs}` : ''}`);
         }
       } catch {
         // Ignore history errors on restricted WebViews

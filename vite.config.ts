@@ -75,7 +75,7 @@ export default defineConfig(({mode}) => {
           cleanupOutdatedCaches: true,
           navigateFallback: 'index.html',
           navigateFallbackDenylist: [/^\/api\//],
-          ignoreURLParametersMatching: [/^activate$/],
+          ignoreURLParametersMatching: [/^(activate|register|admin|server|api|pair)$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

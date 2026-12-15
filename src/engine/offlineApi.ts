@@ -113,10 +113,13 @@ const ENV_SUPPORT_WHATSAPP =
         .slice(0, 18)
     : '';
 
+export const DEFAULT_APK_URL =
+  'https://github.com/hamse9987/nuuge01/releases/latest/download/Nuuge.apk';
+
 const DEFAULT_SUPPORT: SupportContact = {
   whatsapp: ENV_SUPPORT_WHATSAPP,
   email: '',
-  apkUrl: '',
+  apkUrl: DEFAULT_APK_URL,
 };
 
 function sanitizeApkUrl(raw: unknown): string {

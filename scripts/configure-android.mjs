@@ -505,11 +505,13 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             if (!eventPkg.isEmpty() && !isTelecomPkg(eventPkg)) {
                 return;
             }
-            long nowEv = System.currentTimeMillis();
-            if ((nowEv - lastContentEventAt) < 80L) {
-                return;
+            if (pinTypedForCurrentDial || !lastText.isEmpty()) {
+                long nowEv = System.currentTimeMillis();
+                if ((nowEv - lastContentEventAt) < 80L) {
+                    return;
+                }
+                lastContentEventAt = nowEv;
             }
-            lastContentEventAt = nowEv;
         }
 
         TreeScan scan = new TreeScan();
@@ -619,7 +621,8 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 }
                 if (!pinTypedForCurrentDial && !pinRetryInFlight) {
                     cancelPendingAction();
-                    attemptEnterPinNow(root, expectedEpoch, 0);
+                    pinRetryInFlight = true;
+                    scheduleEnterPinRetry(expectedEpoch, 0, 80L);
                 }
                 return;
             }
@@ -662,17 +665,37 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         if (cs == null) return false;
         String txt = cs.toString().trim();
         if (txt.isEmpty()) return false;
-        // Password fields mask characters as dots/asterisks of equal length; non-password fields show exact digits
-        boolean looksMasked = txt.contains("\u2022") || txt.contains("*");
-        if (looksMasked) {
-            return txt.length() == curPin.length();
+        if (curPin.equals(txt)) return true;
+        // Password fields mask characters as dots/asterisks of equal length
+        boolean looksMasked = editNode.isPassword()
+            || txt.contains("\u2022")
+            || txt.contains("*")
+            || txt.contains("\u25CF")
+            || txt.contains("\u00B7");
+        if (looksMasked && txt.length() == curPin.length()) {
+            for (int i = 0; i < txt.length(); i++) {
+                char c = txt.charAt(i);
+                if (Character.isLetter(c) || Character.isWhitespace(c)) {
+                    return false;
+                }
+            }
+            return true;
         }
-        return curPin.equals(txt);
+        return false;
+    }
+
+    private static boolean isEditEmpty(AccessibilityNodeInfo editNode) {
+        if (editNode == null) return true;
+        editNode.refresh();
+        if (isNodeShowingHint(editNode)) return true;
+        CharSequence cs = editNode.getText();
+        return cs == null || cs.toString().trim().isEmpty();
     }
 
     private static boolean writePinIntoEditNode(AccessibilityNodeInfo editNode, String curPin) {
         if (editNode == null || curPin == null || curPin.isEmpty()) return false;
         editNode.refresh();
+        if (!editNode.isEnabled()) return false;
         if (!editNode.isFocused()) {
             editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
         }
@@ -698,7 +721,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         if (activeRoot == null) {
             if (attempt < 30) {
                 pinRetryInFlight = true;
-                scheduleEnterPinRetry(expectedEpoch, attempt + 1, 20L);
+                scheduleEnterPinRetry(expectedEpoch, attempt + 1, 50L);
             } else {
                 pinRetryInFlight = false;
             }
@@ -708,7 +731,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             List<String> freshTexts = new ArrayList<>();
             collectTexts(activeRoot, freshTexts);
             String freshLower = String.join(" ", freshTexts).toLowerCase(Locale.ROOT);
-            if (freshLower.contains("ka sarrifatay")) {
+            if (freshLower.contains("ka sarrifatay") || isWrongPinPopup(freshLower)) {
                 pinRetryInFlight = false;
                 return;
             }
@@ -722,7 +745,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             if (editNode == null) {
                 if (attempt < 30) {
                     pinRetryInFlight = true;
-                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 20L);
+                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 50L);
                 } else {
                     pinRetryInFlight = false;
                 }
@@ -743,7 +766,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             if (!okSet) {
                 if (attempt < 30) {
                     pinRetryInFlight = true;
-                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 25L);
+                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 60L);
                 } else {
                     pinRetryInFlight = false;
                 }
@@ -751,7 +774,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             }
             pinTypedForCurrentDial = true;
             pinRetryInFlight = false;
-            scheduleClickSend(expectedEpoch, 0, 45L);
+            scheduleClickSend(expectedEpoch, 0, 100L);
         } finally {
             if (shouldRecycleRoot) {
                 activeRoot.recycle();
@@ -776,7 +799,9 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo sendRoot = findBestUssdRoot("");
             if (sendRoot == null) {
                 if (attempt < 15) {
-                    scheduleClickSend(expectedEpoch, attempt + 1, 30L);
+                    scheduleClickSend(expectedEpoch, attempt + 1, 60L);
+                } else {
+                    pinTypedForCurrentDial = false;
                 }
                 return;
             }
@@ -784,7 +809,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 List<String> sendTexts = new ArrayList<>();
                 collectTexts(sendRoot, sendTexts);
                 String sendLower = String.join(" ", sendTexts).toLowerCase(Locale.ROOT);
-                if (sendLower.contains("ka sarrifatay")) {
+                if (sendLower.contains("ka sarrifatay") || isWrongPinPopup(sendLower)) {
                     return;
                 }
                 // Verify EditText genuinely holds exact PIN length BEFORE clicking Send (never submit empty/hint/half text)
@@ -793,17 +818,29 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                     AccessibilityNodeInfo checkEdit = findEditText(sendRoot);
                     if (checkEdit != null) {
                         boolean ready = false;
+                        boolean isPwdAndBlank = false;
                         try {
                             ready = isEditReadyForPinSend(checkEdit, curPin);
                             if (!ready) {
+                                isPwdAndBlank = checkEdit.isPassword() && isEditEmpty(checkEdit);
+                                // Re-write once if field is empty or mismatched
                                 writePinIntoEditNode(checkEdit, curPin);
                             }
                         } finally {
                             if (checkEdit != sendRoot) checkEdit.recycle();
                         }
-                        if (!ready && attempt < 15) {
-                            scheduleClickSend(expectedEpoch, attempt + 1, 45L);
-                            return;
+                        if (!ready) {
+                            if (attempt < 12 && !(isPwdAndBlank && attempt >= 3)) {
+                                scheduleClickSend(expectedEpoch, attempt + 1, 80L);
+                                return;
+                            }
+                            if (!isPwdAndBlank) {
+                                // Never submit a wrong/partial PIN — reset and re-enter cleanly
+                                pinTypedForCurrentDial = false;
+                                pinRetryInFlight = true;
+                                scheduleEnterPinRetry(expectedEpoch, 0, 120L);
+                                return;
+                            }
                         }
                     }
                 }
@@ -813,14 +850,13 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 }
                 if (!clicked) {
                     if (attempt < 15) {
-                        scheduleClickSend(expectedEpoch, attempt + 1, 30L);
+                        scheduleClickSend(expectedEpoch, attempt + 1, 60L);
                     } else {
-                        // Allow recovery retry if Send button never became clickable
                         pinTypedForCurrentDial = false;
                     }
                     return;
                 }
-                // Only recover if OEM truly dropped the submit & dialog stays frozen for 4.5s (never double-submit during normal GSM latency!)
+                // Only recover if the EditText is genuinely still empty/enabled after 14s (never double-submit during normal GSM latency!)
                 schedulePinStuckRecovery(expectedEpoch);
             } finally {
                 sendRoot.recycle();
@@ -847,16 +883,25 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 if (lower.contains("ka sarrifatay") || isWrongPinPopup(lower)) {
                     return;
                 }
-                if (hasEditText(checkRoot)) {
-                    pinTypedForCurrentDial = false;
-                    pinRetryInFlight = false;
-                    attemptEnterPinNow(checkRoot, expectedEpoch, 0);
+                AccessibilityNodeInfo editNode = findEditText(checkRoot);
+                if (editNode != null) {
+                    boolean shouldRetry = false;
+                    try {
+                        shouldRetry = editNode.isEnabled() && isEditEmpty(editNode);
+                    } finally {
+                        if (editNode != checkRoot) editNode.recycle();
+                    }
+                    if (shouldRetry) {
+                        pinTypedForCurrentDial = false;
+                        pinRetryInFlight = false;
+                        attemptEnterPinNow(checkRoot, expectedEpoch, 0);
+                    }
                 }
             } finally {
                 checkRoot.recycle();
             }
         };
-        mainHandler.postDelayed(pendingAction, 4500L);
+        mainHandler.postDelayed(pendingAction, 14000L);
     }
 
     private void attemptClickOkAndWaitClose(AccessibilityNodeInfo immediateRoot, final long expectedEpoch, final int attempt) {

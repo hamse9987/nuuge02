@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import { NuugeLogo } from './NuugeLogo';
 import { ConfirmDialog } from './Sheets';
+import { openDirectWhatsAppChat } from '../hooks/useAndroidBridge';
 import {
   ActivationKeyRecord,
   AdminStatusResponse,
@@ -54,6 +55,7 @@ import {
   apiAdminUpdateUserStatus,
   cacheOwnerPasswordForPairing,
   DEFAULT_APK_URL,
+  DEFAULT_SUPPORT_WHATSAPP,
   exportOwnerPairingCode,
   getApiBase,
   getCustomApiBase,
@@ -126,11 +128,12 @@ function getAdminPortalLink(): string {
   return `${origin}/?admin=1`;
 }
 
-function buildAppDownloadMessage(apkUrl?: string): string {
+function buildAppDownloadMessage(apkUrl?: string, whatsapp?: string): string {
   const origin = getPublicAppOrigin();
   const originKind = getOriginKind(origin);
   const regLink = getRegistrationLink();
   const dlLink = getAppDownloadLink(apkUrl);
+  const waNum = (whatsapp ?? '').replace(/\D/g, '') || DEFAULT_SUPPORT_WHATSAPP;
   const lines: string[] = [];
 
   if (originKind !== 'local') {
@@ -150,27 +153,30 @@ function buildAppDownloadMessage(apkUrl?: string): string {
 
   lines.push(
     '',
-    'Markaad isdiiwaangeliso, email-kaaga ayaan toos kuugu active garaynayaa ama Active Key-gaaga ayaan kuu soo dirayaa.',
+    `Markaad isdiiwaangeliso, iigala soo xidhiidh WhatsApp-ka (+${waNum}) si aan kuugu furo ama aan kuugu soo diro Active Key-gaaga.`,
   );
   return lines.join('\n');
 }
 
-function buildSendMessage(key: ActivationKeyRecord, apkUrl?: string): string {
+function buildSendMessage(key: ActivationKeyRecord, apkUrl?: string, whatsapp?: string): string {
   const origin = getPublicAppOrigin();
   const originKind = getOriginKind(origin);
   const dlLink = getAppDownloadLink(apkUrl);
+  const waNum = (whatsapp ?? '').replace(/\D/g, '') || DEFAULT_SUPPORT_WHATSAPP;
   if (originKind !== 'local') {
     const activateLink = `${origin}/?activate=${encodeURIComponent(key.keyCode)}`;
     return [
       `Nuuge Active Key for ${key.recipientName}: ${key.keyCode}`,
       `Ku soo gal Nuuge APK email-ka iyo password-ka aad isku diiwaangelisay, ka dibna geli furahan (Active Key) ama fur: ${activateLink}`,
       `Soo deji Nuuge Android APK: ${dlLink}`,
+      `WhatsApp Support: https://wa.me/${waNum}`,
     ].join('\n');
   }
   return [
     `Nuuge Active Key for ${key.recipientName}: ${key.keyCode}`,
     `Geli furahan (Active Key) gudaha Nuuge Android APK si uu kuugu furmo.`,
     `Soo deji Nuuge Android APK: ${dlLink}`,
+    `WhatsApp Support: https://wa.me/${waNum}`,
   ].join('\n');
 }
 
@@ -202,7 +208,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [users, setUsers] = useState<AdminUserRecord[]>([]);
   const [loading, setLoading] = useState(false);
 
-  const [supportWhatsapp, setSupportWhatsapp] = useState('');
+  const [supportWhatsapp, setSupportWhatsapp] = useState(DEFAULT_SUPPORT_WHATSAPP);
   const [supportApkUrl, setSupportApkUrl] = useState('');
   const [savingSupport, setSavingSupport] = useState(false);
   const [supportSavedNote, setSupportSavedNote] = useState<string | null>(null);
@@ -327,7 +333,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         setKeys(data.keys ?? []);
         setUsers(data.users ?? []);
         if (data.supportContact) {
-          setSupportWhatsapp(data.supportContact.whatsapp || '');
+          setSupportWhatsapp(data.supportContact.whatsapp || DEFAULT_SUPPORT_WHATSAPP);
           setSupportApkUrl(data.supportContact.apkUrl || '');
         }
       }
@@ -1501,7 +1507,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                             setSupportWhatsapp(e.target.value);
                             setSupportError(null);
                           }}
-                          placeholder="Geli lambarkaaga WhatsApp (e.g. 252657...)"
+                          placeholder="Geli lambarkaaga WhatsApp (e.g. 252659985558)"
                           className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)]"
                         />
                       </div>
@@ -1970,9 +1976,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         </a>
                       ) : sanitizeContactDigits(justCreated.recipientContact).length >= 7 ? (
                         <a
-                          href={`https://wa.me/${sanitizeContactDigits(justCreated.recipientContact)}?text=${encodeURIComponent(buildSendMessage(justCreated, supportApkUrl))}`}
+                          href={`https://wa.me/${sanitizeContactDigits(justCreated.recipientContact)}?text=${encodeURIComponent(buildSendMessage(justCreated, supportApkUrl, supportWhatsapp))}`}
                           target="_blank"
                           rel="noopener noreferrer"
+                          onClick={(e) => {
+                            if (
+                              openDirectWhatsAppChat(
+                                sanitizeContactDigits(justCreated.recipientContact),
+                                buildSendMessage(justCreated, supportApkUrl, supportWhatsapp),
+                              )
+                            ) {
+                              e.preventDefault();
+                            }
+                          }}
                           className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-[var(--bg-muted)]"
                         >
                           WhatsApp Key
@@ -2249,9 +2265,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         </button>
                         {sanitizeContactDigits(reqCreatedKey.user.phone || reqCreatedKey.key.recipientContact).length >= 7 && (
                           <a
-                            href={`https://wa.me/${sanitizeContactDigits(reqCreatedKey.user.phone || reqCreatedKey.key.recipientContact)}?text=${encodeURIComponent(buildSendMessage(reqCreatedKey.key, supportApkUrl))}`}
+                            href={`https://wa.me/${sanitizeContactDigits(reqCreatedKey.user.phone || reqCreatedKey.key.recipientContact)}?text=${encodeURIComponent(buildSendMessage(reqCreatedKey.key, supportApkUrl, supportWhatsapp))}`}
                             target="_blank"
                             rel="noopener noreferrer"
+                            onClick={(e) => {
+                              if (
+                                openDirectWhatsAppChat(
+                                  sanitizeContactDigits(reqCreatedKey.user.phone || reqCreatedKey.key.recipientContact),
+                                  buildSendMessage(reqCreatedKey.key, supportApkUrl, supportWhatsapp),
+                                )
+                              ) {
+                                e.preventDefault();
+                              }
+                            }}
                             className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[var(--accent-primary)] text-white"
                           >
                             <MessageCircle className="w-3.5 h-3.5" />
@@ -2508,9 +2534,19 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                     </button>
                                     {sanitizeContactDigits(u.phone).length >= 7 && (
                                       <a
-                                        href={`https://wa.me/${sanitizeContactDigits(u.phone)}?text=${encodeURIComponent(buildSendMessage(matchedKeyObj, supportApkUrl))}`}
+                                        href={`https://wa.me/${sanitizeContactDigits(u.phone)}?text=${encodeURIComponent(buildSendMessage(matchedKeyObj, supportApkUrl, supportWhatsapp))}`}
                                         target="_blank"
                                         rel="noopener noreferrer"
+                                        onClick={(e) => {
+                                          if (
+                                            openDirectWhatsAppChat(
+                                              sanitizeContactDigits(u.phone),
+                                              buildSendMessage(matchedKeyObj, supportApkUrl, supportWhatsapp),
+                                            )
+                                          ) {
+                                            e.preventDefault();
+                                          }
+                                        }}
                                         className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[var(--accent-primary)] text-white"
                                       >
                                         Send WhatsApp

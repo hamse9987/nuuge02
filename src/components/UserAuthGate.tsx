@@ -26,12 +26,17 @@ import {
   apiUserRegister,
   apiUserVerifyMe,
   DEFAULT_APK_URL,
+  DEFAULT_SUPPORT_WHATSAPP,
   encodeCustomerRequestCode,
   SupportContact,
   UserActivation,
   UserProfile,
 } from '../engine/offlineApi';
-import { hasNativeAndroidBridge } from '../hooks/useAndroidBridge';
+import {
+  hasNativeAndroidBridge,
+  normalizeWhatsAppDigits,
+  openDirectWhatsAppChat,
+} from '../hooks/useAndroidBridge';
 
 export type { UserActivation, UserProfile };
 
@@ -93,7 +98,7 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(activationNotice ?? null);
   const [support, setSupport] = useState<SupportContact>({
-    whatsapp: '',
+    whatsapp: DEFAULT_SUPPORT_WHATSAPP,
     email: '',
     apkUrl: DEFAULT_APK_URL,
   });
@@ -277,10 +282,9 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
     .filter(Boolean)
     .join('\n');
 
-  const waHref =
-    support.whatsapp.length >= 7
-      ? `https://wa.me/${support.whatsapp}?text=${encodeURIComponent(contactMessage)}`
-      : `https://wa.me/?text=${encodeURIComponent(contactMessage)}`;
+  const normalizedSupportWa = normalizeWhatsAppDigits(support.whatsapp);
+  const waTarget = normalizedSupportWa.length >= 7 ? normalizedSupportWa : DEFAULT_SUPPORT_WHATSAPP;
+  const waHref = `https://wa.me/${waTarget}?text=${encodeURIComponent(contactMessage)}`;
 
   return (
     <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] flex flex-col justify-between p-5 sm:p-6">
@@ -571,26 +575,6 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
               </button>
             </form>
 
-            {!isNativeApk && (
-              <div className="bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-2xl p-4 space-y-2.5">
-                <div className="text-xs font-bold text-[var(--text-primary)]">
-                  Ku rakib Nuuge Android APK
-                </div>
-                <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-                  Soo deji app-ka Android hoose, ku shub taleefankaaga, ka dibna ku gal isla Email-kaaga (<strong>{userProfile?.email}</strong>) iyo Password-kaaga.
-                </p>
-                <a
-                  href={apkDownloadUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-[var(--accent-tint)] text-[var(--accent-tint-fg)] text-xs font-bold hover:opacity-90 transition-colors"
-                >
-                  <Download className="w-4 h-4 shrink-0" />
-                  Download Nuuge Android APK
-                </a>
-              </div>
-            )}
-
             <div className="text-center text-sm text-[var(--text-muted)]">
               Need a key?{' '}
               <button
@@ -614,21 +598,22 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
                   Signed in as {userProfile?.email}
                 </div>
                 <p className="text-xs text-[var(--text-muted)] leading-relaxed">
-                  {support.whatsapp.length >= 7
-                    ? 'Ku dir fariintan WhatsApp-ka Admin-ka si uu markiiba kuu soo diro Active Key-gaaga.'
-                    : 'Ku dir fariintan WhatsApp-ka Admin-kaaga (dooro chat-ka Admin-ka) si uu kuugu soo diro Active Key-gaaga.'}
+                  Halka lagala soo xidhiidho waa <strong>WhatsApp-ka kaliya (+{waTarget})</strong> — taabo hoose si aad codsigaaga toos ugu dirto.
                 </p>
                 <div className="flex flex-wrap gap-2">
                   <a
                     href={waHref}
                     target="_blank"
                     rel="noopener noreferrer"
+                    onClick={(e) => {
+                      if (openDirectWhatsAppChat(waTarget, contactMessage)) {
+                        e.preventDefault();
+                      }
+                    }}
                     className="flex-1 min-w-[170px] inline-flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-semibold hover:bg-[var(--accent-hover)] transition-colors"
                   >
                     <MessageCircle className="w-4 h-4 shrink-0" />
-                    {support.whatsapp.length >= 7
-                      ? `Send WhatsApp (+${support.whatsapp})`
-                      : 'Send via WhatsApp'}
+                    {`Send WhatsApp (+${waTarget})`}
                   </a>
                   <button
                     type="button"
@@ -665,8 +650,21 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
         )}
       </div>
 
-      <div className="max-w-md w-full mx-auto flex items-center justify-between text-xs text-[var(--text-muted)] pb-2">
-        <span>Nuuge · 100 buys/SIM</span>
+      <div className="max-w-md w-full mx-auto flex items-center justify-between gap-2 text-xs text-[var(--text-muted)] pb-2">
+        <a
+          href={`https://wa.me/${waTarget}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => {
+            if (openDirectWhatsAppChat(waTarget, '')) {
+              e.preventDefault();
+            }
+          }}
+          className="inline-flex items-center gap-1.5 text-[var(--accent-primary)] font-medium hover:underline underline-offset-4"
+        >
+          <MessageCircle className="w-3.5 h-3.5" />
+          WhatsApp: +{waTarget}
+        </a>
         <button
           type="button"
           onClick={onOpenAdminPortal}

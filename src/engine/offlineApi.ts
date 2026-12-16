@@ -107,8 +107,10 @@ const OFFLINE_KEYS_KEY = 'nuuge_offline_keys_v1';
 const OWNER_VERIFIER_KEY = 'nuuge_owner_verifier_v1';
 const CUSTOM_API_BASE_KEY = 'nuuge_api_base_v1';
 
+export const DEFAULT_SUPPORT_WHATSAPP = '252659985558';
+
 const ENV_SUPPORT_WHATSAPP =
-  typeof import.meta !== 'undefined' &&
+  (typeof import.meta !== 'undefined' &&
   typeof (import.meta as unknown as { env?: Record<string, string | undefined> }).env
     ?.VITE_NUUGE_SUPPORT_WHATSAPP === 'string'
     ? (
@@ -117,7 +119,7 @@ const ENV_SUPPORT_WHATSAPP =
       )
         .replace(/\D/g, '')
         .slice(0, 18)
-    : '';
+    : '') || DEFAULT_SUPPORT_WHATSAPP;
 
 export const DEFAULT_APK_URL =
   'https://github.com/hamse9987/nuuge02/releases/latest/download/app-debug.apk';
@@ -249,6 +251,14 @@ export function saveOfflineSession(session: OfflineSession | null): void {
   }
 }
 
+function normalizeWhatsAppDigits(raw: string): string {
+  let digits = (raw || '').replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('0') && digits.length === 10) digits = `252${digits.slice(1)}`;
+  else if (digits.length === 9 && (digits.startsWith('6') || digits.startsWith('7'))) digits = `252${digits}`;
+  return digits.slice(0, 18);
+}
+
 function readCachedSupport(): SupportContact {
   try {
     const raw = localStorage.getItem(OFFLINE_SUPPORT_KEY);
@@ -259,8 +269,11 @@ function readCachedSupport(): SupportContact {
       !rawApk || rawApk.includes('hamse9987/nuuge01/releases')
         ? DEFAULT_APK_URL
         : rawApk;
+    const rawWa = normalizeWhatsAppDigits(String(parsed.whatsapp || ''));
+    const whatsapp =
+      !rawWa || rawWa === '252634758252' ? ENV_SUPPORT_WHATSAPP : rawWa;
     return {
-      whatsapp: String(parsed.whatsapp || '').replace(/\D/g, '') || ENV_SUPPORT_WHATSAPP,
+      whatsapp,
       email: String(parsed.email || '').trim(),
       apkUrl,
     };
@@ -606,7 +619,7 @@ export async function apiGetSupportContact(): Promise<SupportContact> {
     if (res.ok && data?.supportContact) {
       const rawApk = sanitizeApkUrl(data.supportContact.apkUrl);
       const clean: SupportContact = {
-        whatsapp: String(data.supportContact.whatsapp || '').replace(/\D/g, ''),
+        whatsapp: String(data.supportContact.whatsapp || '').replace(/\D/g, '') || ENV_SUPPORT_WHATSAPP,
         email: String(data.supportContact.email || '').trim(),
         apkUrl:
           !rawApk || rawApk.includes('hamse9987/nuuge01/releases')
@@ -723,12 +736,6 @@ export async function apiUserRegister(input: {
     return {
       ok: false,
       error: 'This phone number is already registered. Only one email and one phone are allowed.',
-    };
-  }
-  if (localUsers.some((u) => getLocalUserAllowedDevices(u).some((d) => d.deviceId === input.deviceId))) {
-    return {
-      ok: false,
-      error: 'This phone is already locked to another account. Only one email per phone is allowed.',
     };
   }
   const now = Date.now();
@@ -856,15 +863,6 @@ export async function apiUserLogin(input: {
     }
     found.maxDevices = maxAllowed;
   } else if (allowedDevices.length < maxAllowed) {
-    const otherAccountOnDevice = localUsers.find(
-      (u) => u.id !== found.id && getLocalUserAllowedDevices(u).some((d) => d.deviceId === input.deviceId),
-    );
-    if (otherAccountOnDevice) {
-      return {
-        ok: false,
-        error: 'This phone is already bound to another email. Only one email per phone is allowed.',
-      };
-    }
     allowedDevices.push({
       deviceId: input.deviceId,
       deviceName,
@@ -1137,15 +1135,6 @@ export async function apiUserActivateKey(input: {
       existingUserDevice.lastSeenAt = now;
       existingUserDevice.deviceName = deviceName;
     } else if (existingAllowed.length < effectiveMaxDevices) {
-      const otherUserOnPhone = users.find(
-        (u) => u.id !== userEntry!.id && getLocalUserAllowedDevices(u).some((d) => d.deviceId === input.deviceId),
-      );
-      if (otherUserOnPhone) {
-        return {
-          ok: false,
-          error: 'This phone is already bound to another email. Only one email per phone is allowed.',
-        };
-      }
       existingAllowed.push({
         deviceId: input.deviceId,
         deviceName,
@@ -1171,15 +1160,6 @@ export async function apiUserActivateKey(input: {
     userEntry.activeKeyCode = record.keyCode;
     userEntry.lastLoginAt = now;
   } else {
-    const otherUserOnPhone = users.find((u) =>
-      getLocalUserAllowedDevices(u).some((d) => d.deviceId === input.deviceId),
-    );
-    if (otherUserOnPhone) {
-      return {
-        ok: false,
-        error: 'This phone is already bound to another email. Only one email per phone is allowed.',
-      };
-    }
     userEntry = {
       id: makeUuid(),
       email: targetEmail,
@@ -1573,15 +1553,15 @@ export async function apiAdminSaveSupportContact(
     return { ok: false, error: 'Enter a valid APK download link starting with https:// or http://.' };
   }
   const clean: SupportContact = {
-    whatsapp: input.whatsapp.replace(/\D/g, '').slice(0, 18),
+    whatsapp: normalizeWhatsAppDigits(input.whatsapp) || DEFAULT_SUPPORT_WHATSAPP,
     email: input.email.trim().toLowerCase().slice(0, 120),
-    apkUrl: cleanApk,
+    apkUrl: cleanApk || DEFAULT_APK_URL,
   };
   if (clean.email && !isValidEmail(clean.email)) {
     return { ok: false, error: 'Enter a valid support email address.' };
   }
   if (input.whatsapp.trim() && (clean.whatsapp.length < 7 || clean.whatsapp.length > 18)) {
-    return { ok: false, error: 'Enter a valid WhatsApp number with country code (e.g. 252657...).' };
+    return { ok: false, error: 'Enter a valid WhatsApp number with country code (e.g. 252659985558).' };
   }
 
   if (!adminToken.startsWith('local-admin:')) {

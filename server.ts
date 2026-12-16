@@ -88,8 +88,10 @@ function assertSafeStorePath(targetPath: string): string {
 const DEFAULT_APK_URL =
   'https://github.com/hamse9987/nuuge02/releases/latest/download/app-debug.apk';
 
+const DEFAULT_SUPPORT_WHATSAPP = '252659985558';
+
 const DEFAULT_SUPPORT_CONTACT: SupportContact = {
-  whatsapp: '',
+  whatsapp: DEFAULT_SUPPORT_WHATSAPP,
   email: '',
   apkUrl: DEFAULT_APK_URL,
 };
@@ -109,9 +111,19 @@ function sanitizeApkUrl(raw: unknown): string {
   return '';
 }
 
+function normalizeWhatsAppPhone(raw: string): string {
+  let digits = raw.replace(/\D/g, '');
+  if (digits.startsWith('00')) digits = digits.slice(2);
+  if (digits.startsWith('0') && digits.length === 10) digits = `252${digits.slice(1)}`;
+  else if (digits.length === 9 && (digits.startsWith('6') || digits.startsWith('7'))) digits = `252${digits}`;
+  return digits.slice(0, 18);
+}
+
 function sanitizeSupportContact(raw: Partial<SupportContact> | undefined): SupportContact {
   const rawWa = typeof raw?.whatsapp === 'string' ? raw.whatsapp.trim() : '';
-  const whatsapp = rawWa.replace(/[^\d+]/g, '').slice(0, 20);
+  const digits = normalizeWhatsAppPhone(rawWa);
+  const whatsapp =
+    !digits || digits === '252634758252' ? DEFAULT_SUPPORT_WHATSAPP : digits;
   const rawEmail = typeof raw?.email === 'string' ? raw.email.trim().toLowerCase().slice(0, 120) : '';
   const email = rawEmail && isValidEmail(rawEmail) ? rawEmail : '';
   const cleanApk = sanitizeApkUrl(raw?.apkUrl);
@@ -496,9 +508,9 @@ async function startServer() {
       res.status(400).json({ error: 'Enter a valid support email address.' });
       return;
     }
-    const cleanDigits = rawWa.replace(/\D/g, '');
+    const cleanDigits = normalizeWhatsAppPhone(rawWa);
     if (rawWa && (cleanDigits.length < 7 || cleanDigits.length > 18)) {
-      res.status(400).json({ error: 'Enter a valid WhatsApp number with country code (e.g. 252657...).' });
+      res.status(400).json({ error: 'Enter a valid WhatsApp number with country code (e.g. 252659985558).' });
       return;
     }
     const cleanApkUrl = sanitizeApkUrl(rawApkUrl);
@@ -1081,15 +1093,6 @@ async function startServer() {
       });
       return;
     }
-    const deviceOwner = store.users.find((u) =>
-      getUserAllowedDevices(u).some((d) => d.deviceId === deviceId),
-    );
-    if (deviceOwner) {
-      res.status(403).json({
-        error: 'This phone is already registered to another account. Only one email per phone is allowed unless reset by admin.',
-      });
-      return;
-    }
 
     const now = Date.now();
     const newUser: UserAccountRecord = {
@@ -1174,16 +1177,6 @@ async function startServer() {
       }
       user.maxDevices = maxAllowed;
     } else if (allowedDevices.length < maxAllowed) {
-      const otherAccountOnDevice = store.users.find(
-        (u) => u.id !== user.id && getUserAllowedDevices(u).some((d) => d.deviceId === deviceId),
-      );
-      if (otherAccountOnDevice) {
-        res.status(403).json({
-          code: 'OTHER_DEVICE',
-          error: 'This phone is already bound to another email. Only one email per phone is allowed.',
-        });
-        return;
-      }
       allowedDevices.push({
         deviceId,
         deviceName,
@@ -1459,15 +1452,6 @@ async function startServer() {
         existingUserDevice.lastSeenAt = now;
         existingUserDevice.deviceName = deviceName;
       } else if (allowedDevices.length < effectiveMaxDevices) {
-        const otherAccountOnDevice = store.users.find(
-          (u) => u.id !== user!.id && getUserAllowedDevices(u).some((d) => d.deviceId === deviceId),
-        );
-        if (otherAccountOnDevice) {
-          res.status(403).json({
-            error: 'This phone is already locked to another email account.',
-          });
-          return;
-        }
         allowedDevices.push({
           deviceId,
           deviceName,
@@ -1494,15 +1478,6 @@ async function startServer() {
       }
       user.lastLoginAt = now;
     } else {
-      const otherAccountOnDevice = store.users.find((u) =>
-        getUserAllowedDevices(u).some((d) => d.deviceId === deviceId),
-      );
-      if (otherAccountOnDevice) {
-        res.status(403).json({
-          error: 'This phone is already registered to another email account.',
-        });
-        return;
-      }
       const cleanPhoneDigits = normalizePhoneDigits(phone);
       if (
         cleanPhoneDigits.length >= 6 &&

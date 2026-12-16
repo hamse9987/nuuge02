@@ -17,6 +17,7 @@ export interface NuugeAndroidNativeBridge {
   getSimsJson?: () => string;
   getDeviceId?: () => string;
   getDeviceName?: () => string;
+  openWhatsAppChat?: (phoneDigits: string, message: string) => boolean;
 }
 
 declare global {
@@ -288,6 +289,33 @@ export function launchRealAndroidDial(ussdCode: string, subId: number): 'native'
   link.click();
   document.body.removeChild(link);
   return 'tel';
+}
+
+export function normalizeWhatsAppDigits(raw: string): string {
+  let digits = (raw || '').replace(/\D/g, '');
+  if (digits.startsWith('00')) {
+    digits = digits.slice(2);
+  }
+  if (digits.startsWith('0') && digits.length === 10) {
+    digits = `252${digits.slice(1)}`;
+  } else if (digits.length === 9 && (digits.startsWith('6') || digits.startsWith('7'))) {
+    digits = `252${digits}`;
+  }
+  return digits.slice(0, 18);
+}
+
+export function openDirectWhatsAppChat(phoneDigits: string, text: string): boolean {
+  if (typeof window === 'undefined') return false;
+  const normalized = normalizeWhatsAppDigits(phoneDigits);
+  if (normalized.length < 7) return false;
+  try {
+    if (window.NuugeAndroid?.openWhatsAppChat) {
+      return Boolean(window.NuugeAndroid.openWhatsAppChat(normalized, text));
+    }
+  } catch {
+    // Fall back to link navigation
+  }
+  return false;
 }
 
 export async function sendRealAndroidNotification(title: string, body: string): Promise<void> {

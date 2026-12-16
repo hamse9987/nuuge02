@@ -67,6 +67,16 @@ for (const perm of permissions) {
 
 if (!manifest.includes('<queries>')) {
   const queriesBlock = `    <queries>
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="whatsapp" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.DIAL" />
             <data android:scheme="tel" />
@@ -79,6 +89,21 @@ if (!manifest.includes('<queries>')) {
 
 `;
   manifest = manifest.replace('<application', `${queriesBlock}    <application`);
+} else if (!manifest.includes('android:scheme="whatsapp"')) {
+  manifest = manifest.replace(
+    '</queries>',
+    `        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="whatsapp" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="https" />
+        </intent>
+    </queries>`,
+  );
 }
 
 if (!manifest.includes('NuugeUssdAccessibilityService')) {
@@ -1776,6 +1801,56 @@ public class MainActivity extends BridgeActivity {
                 // Fall back below
             }
             return "Android Phone";
+        }
+
+        @JavascriptInterface
+        public boolean openWhatsAppChat(String phoneDigits, String message) {
+            try {
+                String digits = phoneDigits != null ? phoneDigits.replaceAll("[^0-9]", "") : "";
+                if (digits.startsWith("00")) {
+                    digits = digits.substring(2);
+                }
+                if (digits.startsWith("0") && digits.length() == 10) {
+                    digits = "252" + digits.substring(1);
+                } else if (digits.length() == 9 && (digits.startsWith("6") || digits.startsWith("7"))) {
+                    digits = "252" + digits;
+                }
+                if (digits.length() < 7) {
+                    digits = "252659985558";
+                }
+                String msg = message != null ? message : "";
+                String encodedMsg = Uri.encode(msg);
+                Uri waUri = Uri.parse("whatsapp://send?phone=" + digits + "&text=" + encodedMsg);
+                String[] pkgs = new String[] { "com.whatsapp", "com.whatsapp.w4b" };
+                for (String pkg : pkgs) {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_VIEW, waUri);
+                        intent.setPackage(pkg);
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(intent);
+                        return true;
+                    } catch (Exception ignored) {
+                        // Try next WhatsApp client or generic scheme
+                    }
+                }
+                try {
+                    Intent genericWa = new Intent(Intent.ACTION_VIEW, waUri);
+                    genericWa.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(genericWa);
+                    return true;
+                } catch (Exception ignored) {
+                    // Fall back to wa.me URL
+                }
+                Intent webWa = new Intent(
+                    Intent.ACTION_VIEW,
+                    Uri.parse("https://wa.me/" + digits + "?text=" + encodedMsg)
+                );
+                webWa.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(webWa);
+                return true;
+            } catch (Exception ignored) {
+                return false;
+            }
         }
 
         @JavascriptInterface

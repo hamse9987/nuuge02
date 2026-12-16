@@ -9,6 +9,7 @@ export enum PopupKind {
   SUCCESS = 'SUCCESS',
   NO_DOLLARS = 'NO_DOLLARS',
   DAILY_LIMIT = 'DAILY_LIMIT',
+  WRONG_PIN = 'WRONG_PIN',
   NETWORK = 'NETWORK',
   RUNNING = 'RUNNING',
   UNKNOWN = 'UNKNOWN',
@@ -68,6 +69,7 @@ const ERROR_PHRASES = [
   'timed out',
   'timeout',
   'khalad',
+  'qalad',
   'error',
   'failed',
   'try again',
@@ -76,9 +78,6 @@ const ERROR_PHRASES = [
   'rejected',
   'cancelled',
   'canceled',
-  'incorrect pin',
-  'wrong pin',
-  'invalid pin',
   'not valid',
   'invalid',
   'mashquul',
@@ -91,11 +90,43 @@ const WRONG_PIN_PHRASES = [
   'incorrect pin',
   'wrong pin',
   'invalid pin',
+  'bad pin',
+  'pin error',
+  'pin is wrong',
+  'pin is incorrect',
+  'wrong password',
+  'incorrect password',
   'pin khalad',
-  'pin-kaagu waa khalad',
-  'pin kaagu waa khalad',
-  'lambarka sirta ahi waa khalad',
+  'pin qalad',
+  'pinku waa khalad',
+  'pinku waa qalad',
+  'pinka waa khalad',
+  'pinka waa qalad',
   'pin-ka waa khalad',
+  'pin-ka waa qalad',
+  'pin-kaagu waa khalad',
+  'pin-kaagu waa qalad',
+  'pin kaagu waa khalad',
+  'pin kaagu waa qalad',
+  'pinkaagu waa khalad',
+  'pinkaagu waa qalad',
+  'pinku ma saxna',
+  'pinka ma saxna',
+  'pin-ka ma saxna',
+  'pin ma saxna',
+  'pin-kaagu ma saxna',
+  'pin sax maaha',
+  'pin sax ma aha',
+  'pinku sax maaha',
+  'pinku sax ma aha',
+  'pinku anu sax ahyn',
+  'pin aan sax ahayn',
+  'lambarka sirta ahi waa khalad',
+  'lambarka sirta ahi waa qalad',
+  'lambarka sirta ah waa khalad',
+  'lambarka sirta ah waa qalad',
+  'lambar sirta waa khalad',
+  'lambar sirta waa qalad',
 ];
 
 export function normalizePopupText(text: string): string {
@@ -113,7 +144,31 @@ export function latestMessage(text: string): string {
 export function isWrongPinError(text: string): boolean {
   const t = normalizePopupText(latestMessage(text));
   if (!t) return false;
-  return WRONG_PIN_PHRASES.some((p) => t.includes(p));
+  if (WRONG_PIN_PHRASES.some((p) => t.includes(p))) return true;
+  const mentionsPin =
+    /\bpin\b/.test(t) ||
+    t.includes('pin-') ||
+    t.includes('pinka') ||
+    t.includes('pinku') ||
+    t.includes('lambar sir') ||
+    t.includes('lambarka sir') ||
+    t.includes('furaha sir');
+  if (!mentionsPin) return false;
+  return (
+    t.includes('khalad') ||
+    t.includes('qalad') ||
+    t.includes('ma saxna') ||
+    t.includes('sax maaha') ||
+    t.includes('sax ma aha') ||
+    t.includes('aan sax') ||
+    t.includes('sax ahayn') ||
+    t.includes('sax ahyn') ||
+    t.includes('wrong') ||
+    t.includes('incorrect') ||
+    t.includes('invalid') ||
+    t.includes('error') ||
+    t.includes('failed')
+  );
 }
 
 export function classifyPopup(text: string): PopupKind {
@@ -132,6 +187,9 @@ export function classifyPopup(text: string): PopupKind {
   }
   if (NO_DOLLARS_PHRASES.some((p) => t.includes(p))) {
     return PopupKind.NO_DOLLARS;
+  }
+  if (isWrongPinError(t)) {
+    return PopupKind.WRONG_PIN;
   }
   if (ERROR_PHRASES.some((p) => t.includes(p))) {
     return PopupKind.NETWORK;
@@ -217,6 +275,11 @@ export const POPUP_METADATA: Record<
   [PopupKind.DAILY_LIMIT]: {
     label: 'D · Daily Limit Reached',
     action: 'Press OK → Switch SIM or stop & trigger limit alert',
+    tone: 'danger',
+  },
+  [PopupKind.WRONG_PIN]: {
+    label: 'H · Wrong PIN Error',
+    action: 'Do NOT tap OK · Stop immediately & notify user',
     tone: 'danger',
   },
   [PopupKind.NETWORK]: {

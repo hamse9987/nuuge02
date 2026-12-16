@@ -19,11 +19,11 @@ fs.mkdirSync(XML_DIR, { recursive: true });
 /* 1. Accessibility Service XML config */
 const accessibilityXml = `<?xml version="1.0" encoding="utf-8"?>
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
-    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged"
+    android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged|typeViewFocused"
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds"
     android:canRetrieveWindowContent="true"
-    android:notificationTimeout="40"
+    android:notificationTimeout="0"
     android:description="@string/nuuge_accessibility_description" />
 `;
 fs.writeFileSync(path.join(XML_DIR, 'nuuge_accessibility_service.xml'), accessibilityXml, 'utf8');
@@ -116,6 +116,7 @@ import android.view.Gravity;
 import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 import android.widget.Button;
 
 import java.lang.ref.WeakReference;
@@ -131,6 +132,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
     private static String lastText = "";
     private static long lastHandledAt = 0L;
     private static boolean pinTypedForCurrentDial = false;
+    private static boolean pinRetryInFlight = false;
     private static boolean finalPopupHandledForCurrentDial = false;
 
     private Button stopOverlayButton = null;
@@ -141,6 +143,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             mainHandler.removeCallbacks(pendingAction);
             pendingAction = null;
         }
+        pinRetryInFlight = false;
     }
 
     public static void resetLastHandled() {
@@ -149,6 +152,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         lastText = "";
         lastHandledAt = 0L;
         pinTypedForCurrentDial = false;
+        pinRetryInFlight = false;
         finalPopupHandledForCurrentDial = false;
     }
 
@@ -273,6 +277,57 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         }
     }
 
+    private AccessibilityNodeInfo findBestUssdRoot(String eventPkg) {
+        AccessibilityNodeInfo active = getRootInActiveWindow();
+        if (active != null) {
+            CharSequence p = active.getPackageName();
+            String activePkg = p != null ? p.toString().toLowerCase(Locale.ROOT) : eventPkg;
+            if (!activePkg.contains("${APP_ID}")) {
+                List<String> texts = new ArrayList<>();
+                collectTexts(active, texts);
+                String lower = String.join(" ", texts).toLowerCase(Locale.ROOT);
+                if (looksLikeEdahabOrUssd(isTelecomPkg(activePkg), lower)
+                    || hasEditText(active)
+                    || hasOkButton(active)
+                    || hasProgressWidget(active)) {
+                    return active;
+                }
+            }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try {
+                List<AccessibilityWindowInfo> windows = getWindows();
+                if (windows != null) {
+                    for (int i = windows.size() - 1; i >= 0; i--) {
+                        AccessibilityWindowInfo win = windows.get(i);
+                        if (win == null) continue;
+                        AccessibilityNodeInfo root = win.getRoot();
+                        if (root == null) continue;
+                        CharSequence p = root.getPackageName();
+                        String winPkg = p != null ? p.toString().toLowerCase(Locale.ROOT) : "";
+                        if (winPkg.contains("${APP_ID}") || winPkg.contains("inputmethod") || winPkg.contains("keyboard")) {
+                            root.recycle();
+                            continue;
+                        }
+                        List<String> texts = new ArrayList<>();
+                        collectTexts(root, texts);
+                        String lower = String.join(" ", texts).toLowerCase(Locale.ROOT);
+                        if (looksLikeEdahabOrUssd(isTelecomPkg(winPkg), lower)
+                            || (MainActivity.isDialBusy() && (hasEditText(root) || hasOkButton(root) || hasProgressWidget(root)))) {
+                            if (active != null) active.recycle();
+                            return root;
+                        }
+                        root.recycle();
+                    }
+                }
+            } catch (Exception ignored) {
+                // Fall through to active root
+            }
+        }
+        return active;
+    }
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null || !MainActivity.isLoopActive()) {
@@ -282,13 +337,15 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         if (finalPopupHandledForCurrentDial) {
             return;
         }
-        AccessibilityNodeInfo root = getRootInActiveWindow();
+        CharSequence pkgCs = event.getPackageName();
+        String eventPkg = pkgCs != null ? pkgCs.toString().toLowerCase(Locale.ROOT) : "";
+        AccessibilityNodeInfo root = findBestUssdRoot(eventPkg);
         if (root == null) {
             return;
         }
         try {
-            CharSequence pkgCs = event.getPackageName();
-            String pkg = pkgCs != null ? pkgCs.toString().toLowerCase(Locale.ROOT) : "";
+            CharSequence rootPkgCs = root.getPackageName();
+            String pkg = rootPkgCs != null ? rootPkgCs.toString().toLowerCase(Locale.ROOT) : eventPkg;
             // Ignore our own Nuuge window
             if (pkg.contains("${APP_ID}")) {
                 return;
@@ -296,7 +353,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
 
             List<String> texts = new ArrayList<>();
             collectTexts(root, texts);
-            if (texts.isEmpty()) {
+            if (texts.isEmpty() && !hasEditText(root)) {
                 return;
             }
 
@@ -324,55 +381,71 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 "haraa kufilan", "haraa ku filan", "haraaga ku filan", "hadhaaga ku filan",
                 "kuma filna", "insufficient", "not enough"
             });
-            boolean isErrorPopup = !isSuccess && !isDailyLimit && !isNoDollars && containsAny(lower, new String[]{
+            boolean isWrongPin = !isSuccess && !isDailyLimit && !isNoDollars && isWrongPinPopup(lower);
+            boolean isErrorPopup = !isSuccess && !isDailyLimit && !isNoDollars && !isWrongPin && containsAny(lower, new String[]{
                 "connection problem", "invalid mmi", "mmi", "network error",
                 "unable to process", "request failed", "ussd failed",
-                "timed out", "timeout", "khalad", "error", "failed",
+                "timed out", "timeout", "khalad", "qalad", "error", "failed",
                 "try again", "isku day", "waa la diiday", "rejected",
-                "cancelled", "canceled", "incorrect pin", "wrong pin", "invalid pin",
-                "not valid", "invalid", "mashquul", "service unavailable",
-                "no service", "not registered"
+                "cancelled", "canceled", "not valid", "invalid", "mashquul",
+                "service unavailable", "no service", "not registered"
             });
-            boolean isRunning = !isSuccess && !isDailyLimit && !isNoDollars && !isErrorPopup && (
+            boolean isRunning = !isSuccess && !isDailyLimit && !isNoDollars && !isWrongPin && !isErrorPopup && (
                 hasProgressBar || (lower.length() < 100 && containsAny(lower, new String[]{
                     "ussd code running", "running\u2026", "running...", "please wait",
                     "fadlan sug", "sending", "dialing", "calling", "connecting", "processing"
                 }))
             );
-            boolean isPinPrompt = !isSuccess && !isDailyLimit && !isNoDollars && !isErrorPopup && !isRunning && (
+            boolean isPinPrompt = !isSuccess && !isDailyLimit && !isNoDollars && !isWrongPin && !isErrorPopup && !isRunning && (
                 containsAny(lower, new String[]{
-                    "ka sarrifanaysaa", "geli pin", "gali pin", "pin-kaaga", "enter pin", "enter your pin"
-                }) || (hasEditableField && telecomPkg)
+                    "ka sarrifanaysaa", "geli pin", "gali pin", "pin-kaaga", "enter pin", "enter your pin",
+                    "lambarka sirta", "lambar sir", "furaha sirta"
+                }) || (hasEditableField && (telecomPkg || looksLikeEdahabOrUssd(telecomPkg, lower)))
             );
-            boolean isGenericOkDialog = !isSuccess && !isDailyLimit && !isNoDollars && !isErrorPopup
+            boolean isGenericOkDialog = !isSuccess && !isDailyLimit && !isNoDollars && !isWrongPin && !isErrorPopup
                 && !isRunning && !isPinPrompt && !hasEditableField && hasOkActionButton;
             boolean isFinalPopup = isSuccess || isDailyLimit || isNoDollars || isErrorPopup || isGenericOkDialog;
 
             long now = System.currentTimeMillis();
-            if (!isFinalPopup && joined.equals(lastText) && (now - lastHandledAt) < 1000L) {
+            final long expectedEpoch = dialEpoch;
+
+            if (isWrongPin) {
+                finalPopupHandledForCurrentDial = true;
+                cancelPendingAction();
+                MainActivity.clearDialBusy();
+                MainActivity.deliverUssdPopup(joined, true);
+                // Critical rule: NEVER tap OK when PIN is wrong — stop and tell user!
+                return;
+            }
+
+            if (isPinPrompt) {
+                String pin = MainActivity.getActivePin();
+                if (pin == null || pin.isEmpty()) {
+                    return;
+                }
+                if (!joined.equals(lastText) || (now - lastHandledAt) >= 400L) {
+                    lastText = joined;
+                    lastHandledAt = now;
+                    MainActivity.deliverUssdPopup(joined, false);
+                }
+                if (!pinTypedForCurrentDial && !pinRetryInFlight) {
+                    cancelPendingAction();
+                    attemptEnterPinNow(root, expectedEpoch, 0);
+                }
+                return;
+            }
+
+            if (!isFinalPopup && joined.equals(lastText) && (now - lastHandledAt) < 500L) {
                 return;
             }
             lastText = joined;
             lastHandledAt = now;
 
-            final long expectedEpoch = dialEpoch;
-
-            if (isPinPrompt) {
-                if (pinTypedForCurrentDial) {
-                    return;
-                }
-                String pin = MainActivity.getActivePin();
-                if (pin == null || pin.isEmpty()) {
-                    return;
-                }
-                MainActivity.deliverUssdPopup(joined, false);
-                cancelPendingAction();
-                scheduleEnterPinAndSend(expectedEpoch, 0, 50L);
-            } else if (isFinalPopup) {
+            if (isFinalPopup) {
                 finalPopupHandledForCurrentDial = true;
                 cancelPendingAction();
                 MainActivity.deliverUssdPopup(joined, true);
-                scheduleClickOkAndNotifyClosed(expectedEpoch, 0, 80L);
+                attemptClickOkAndWaitClose(root, expectedEpoch, 0);
             } else if (isRunning) {
                 MainActivity.deliverUssdPopup(joined, false);
             } else {
@@ -384,62 +457,90 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         }
     }
 
-    private void scheduleEnterPinAndSend(final long expectedEpoch, final int attempt, final long delayMs) {
-        pendingAction = () -> {
-            pendingAction = null;
-            if (!MainActivity.isLoopActive() || dialEpoch != expectedEpoch || finalPopupHandledForCurrentDial || pinTypedForCurrentDial) {
+    private void attemptEnterPinNow(AccessibilityNodeInfo immediateRoot, final long expectedEpoch, final int attempt) {
+        if (!MainActivity.isLoopActive() || dialEpoch != expectedEpoch || finalPopupHandledForCurrentDial || pinTypedForCurrentDial) {
+            pinRetryInFlight = false;
+            return;
+        }
+        setKeyboardHidden(true);
+        AccessibilityNodeInfo activeRoot = immediateRoot != null ? immediateRoot : findBestUssdRoot("");
+        boolean shouldRecycleRoot = (immediateRoot == null && activeRoot != null);
+        if (activeRoot == null) {
+            if (attempt < 30) {
+                pinRetryInFlight = true;
+                scheduleEnterPinRetry(expectedEpoch, attempt + 1, 15L);
+            } else {
+                pinRetryInFlight = false;
+            }
+            return;
+        }
+        try {
+            List<String> freshTexts = new ArrayList<>();
+            collectTexts(activeRoot, freshTexts);
+            String freshLower = String.join(" ", freshTexts).toLowerCase(Locale.ROOT);
+            if (freshLower.contains("ka sarrifatay") || isWrongPinPopup(freshLower)) {
+                pinRetryInFlight = false;
                 return;
             }
-            setKeyboardHidden(true);
-            AccessibilityNodeInfo activeRoot = getRootInActiveWindow();
-            if (activeRoot == null) {
-                if (attempt < 10) {
-                    scheduleEnterPinAndSend(expectedEpoch, attempt + 1, 60L);
-                }
+            String curPin = MainActivity.getActivePin();
+            if (curPin == null || curPin.isEmpty()) {
+                pinRetryInFlight = false;
                 return;
             }
-            try {
-                List<String> freshTexts = new ArrayList<>();
-                collectTexts(activeRoot, freshTexts);
-                String freshLower = String.join(" ", freshTexts).toLowerCase(Locale.ROOT);
-                if (freshLower.contains("ka sarrifatay")) {
-                    return;
-                }
-                String curPin = MainActivity.getActivePin();
-                if (curPin == null || curPin.isEmpty()) return;
 
-                AccessibilityNodeInfo editNode = findEditText(activeRoot);
-                if (editNode == null) {
-                    if (attempt < 10) {
-                        scheduleEnterPinAndSend(expectedEpoch, attempt + 1, 60L);
-                    }
-                    return;
+            AccessibilityNodeInfo editNode = findEditText(activeRoot);
+            if (editNode == null) {
+                if (attempt < 30) {
+                    pinRetryInFlight = true;
+                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 15L);
+                } else {
+                    pinRetryInFlight = false;
                 }
-                boolean okSet = false;
-                try {
+                return;
+            }
+            boolean okSet = false;
+            try {
+                CharSequence existing = editNode.getText();
+                if (existing != null && curPin.equals(existing.toString().trim())) {
+                    okSet = true;
+                } else {
                     Bundle args = new Bundle();
                     args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, curPin);
                     okSet = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
                     if (!okSet) {
+                        editNode.performAction(AccessibilityNodeInfo.ACTION_CLICK);
                         editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
                         okSet = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
                     }
-                } finally {
-                    if (editNode != activeRoot) {
-                        editNode.recycle();
-                    }
                 }
-                if (!okSet) {
-                    if (attempt < 10) {
-                        scheduleEnterPinAndSend(expectedEpoch, attempt + 1, 60L);
-                    }
-                    return;
-                }
-                pinTypedForCurrentDial = true;
-                scheduleClickSend(expectedEpoch, 0, 70L);
             } finally {
+                if (editNode != activeRoot) {
+                    editNode.recycle();
+                }
+            }
+            if (!okSet) {
+                if (attempt < 30) {
+                    pinRetryInFlight = true;
+                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 15L);
+                } else {
+                    pinRetryInFlight = false;
+                }
+                return;
+            }
+            pinTypedForCurrentDial = true;
+            pinRetryInFlight = false;
+            scheduleClickSend(expectedEpoch, 0, 15L);
+        } finally {
+            if (shouldRecycleRoot) {
                 activeRoot.recycle();
             }
+        }
+    }
+
+    private void scheduleEnterPinRetry(final long expectedEpoch, final int attempt, final long delayMs) {
+        pendingAction = () -> {
+            pendingAction = null;
+            attemptEnterPinNow(null, expectedEpoch, attempt);
         };
         mainHandler.postDelayed(pendingAction, delayMs);
     }
@@ -451,10 +552,10 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 return;
             }
             setKeyboardHidden(true);
-            AccessibilityNodeInfo sendRoot = getRootInActiveWindow();
+            AccessibilityNodeInfo sendRoot = findBestUssdRoot("");
             if (sendRoot == null) {
-                if (attempt < 4) {
-                    scheduleClickSend(expectedEpoch, attempt + 1, 70L);
+                if (attempt < 15) {
+                    scheduleClickSend(expectedEpoch, attempt + 1, 20L);
                 }
                 return;
             }
@@ -462,16 +563,41 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 List<String> sendTexts = new ArrayList<>();
                 collectTexts(sendRoot, sendTexts);
                 String sendLower = String.join(" ", sendTexts).toLowerCase(Locale.ROOT);
-                if (sendLower.contains("ka sarrifatay")) {
+                if (sendLower.contains("ka sarrifatay") || isWrongPinPopup(sendLower)) {
                     return;
                 }
-                boolean clicked = clickButtonMatching(sendRoot, new String[]{"send", "dir", "reply", "ok", "yes", "confirm", "submit", "haa"});
+                // Re-verify EditText didn't get cleared by OEM focus change before clicking Send
+                String curPin = MainActivity.getActivePin();
+                if (curPin != null && !curPin.isEmpty()) {
+                    AccessibilityNodeInfo checkEdit = findEditText(sendRoot);
+                    if (checkEdit != null) {
+                        try {
+                            CharSequence curTxt = checkEdit.getText();
+                            if (curTxt == null || curTxt.toString().trim().isEmpty()) {
+                                Bundle args = new Bundle();
+                                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, curPin);
+                                checkEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                            }
+                        } finally {
+                            if (checkEdit != sendRoot) checkEdit.recycle();
+                        }
+                    }
+                }
+                boolean clicked = clickButtonMatching(sendRoot, new String[]{"send", "dir", "reply", "ok", "yes", "confirm", "submit", "haa", "accept"});
                 if (!clicked) {
                     clicked = clickButtonByViewId(sendRoot, "android:id/button1");
                 }
-                if (!clicked && attempt < 4) {
-                    scheduleClickSend(expectedEpoch, attempt + 1, 70L);
+                if (!clicked) {
+                    if (attempt < 15) {
+                        scheduleClickSend(expectedEpoch, attempt + 1, 20L);
+                    } else {
+                        // Allow recovery retry if Send button never became clickable
+                        pinTypedForCurrentDial = false;
+                    }
+                    return;
                 }
+                // Self-healing safety watch: if OEM dropped submit & same PIN box is still open 650ms later, retry once
+                schedulePinStuckRecovery(expectedEpoch);
             } finally {
                 sendRoot.recycle();
             }
@@ -479,43 +605,95 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         mainHandler.postDelayed(pendingAction, delayMs);
     }
 
-    private void scheduleClickOkAndNotifyClosed(final long expectedEpoch, final int attempt, final long delayMs) {
+    private void schedulePinStuckRecovery(final long expectedEpoch) {
+        pendingAction = () -> {
+            pendingAction = null;
+            if (!MainActivity.isLoopActive() || dialEpoch != expectedEpoch || finalPopupHandledForCurrentDial) {
+                return;
+            }
+            AccessibilityNodeInfo checkRoot = findBestUssdRoot("");
+            if (checkRoot == null) return;
+            try {
+                List<String> texts = new ArrayList<>();
+                collectTexts(checkRoot, texts);
+                String lower = String.join(" ", texts).toLowerCase(Locale.ROOT);
+                if (lower.contains("ka sarrifatay") || isWrongPinPopup(lower)) {
+                    return;
+                }
+                if (hasEditText(checkRoot)) {
+                    pinTypedForCurrentDial = false;
+                    pinRetryInFlight = false;
+                    attemptEnterPinNow(checkRoot, expectedEpoch, 0);
+                }
+            } finally {
+                checkRoot.recycle();
+            }
+        };
+        mainHandler.postDelayed(pendingAction, 650L);
+    }
+
+    private void attemptClickOkAndWaitClose(AccessibilityNodeInfo immediateRoot, final long expectedEpoch, final int attempt) {
+        if (!MainActivity.isLoopActive() || dialEpoch != expectedEpoch) {
+            return;
+        }
+        AccessibilityNodeInfo okRoot = immediateRoot != null ? immediateRoot : findBestUssdRoot("");
+        boolean shouldRecycle = (immediateRoot == null && okRoot != null);
+        boolean clicked = false;
+        if (okRoot != null) {
+            try {
+                clicked = clickButtonMatching(okRoot, new String[]{"ok", "dismiss", "close", "got it"});
+                if (!clicked) {
+                    clicked = clickButtonByViewId(okRoot, "android:id/button1");
+                }
+                if (!clicked) {
+                    clicked = clickButtonMatching(okRoot, new String[]{"cancel"});
+                }
+                if (!clicked) {
+                    clicked = clickButtonByViewId(okRoot, "android:id/button2");
+                }
+            } finally {
+                if (shouldRecycle) {
+                    okRoot.recycle();
+                }
+            }
+        }
+        if (!clicked && attempt < 10) {
+            pendingAction = () -> {
+                pendingAction = null;
+                attemptClickOkAndWaitClose(null, expectedEpoch, attempt + 1);
+            };
+            mainHandler.postDelayed(pendingAction, 20L);
+            return;
+        }
+        scheduleWaitDialogClosed(expectedEpoch, 0);
+    }
+
+    private void scheduleWaitDialogClosed(final long expectedEpoch, final int pollAttempt) {
         pendingAction = () -> {
             pendingAction = null;
             if (!MainActivity.isLoopActive() || dialEpoch != expectedEpoch) {
                 return;
             }
-            AccessibilityNodeInfo okRoot = getRootInActiveWindow();
-            boolean clicked = false;
-            if (okRoot != null) {
+            boolean dialogStillOpen = false;
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            if (root != null) {
                 try {
-                    clicked = clickButtonMatching(okRoot, new String[]{"ok", "dismiss", "close", "got it"});
-                    if (!clicked) {
-                        clicked = clickButtonByViewId(okRoot, "android:id/button1");
-                    }
-                    if (!clicked) {
-                        clicked = clickButtonMatching(okRoot, new String[]{"cancel"});
-                    }
-                    if (!clicked) {
-                        clicked = clickButtonByViewId(okRoot, "android:id/button2");
+                    CharSequence p = root.getPackageName();
+                    String pkg = p != null ? p.toString().toLowerCase(Locale.ROOT) : "";
+                    if (!pkg.contains("${APP_ID}")) {
+                        dialogStillOpen = hasOkButton(root) || hasEditText(root) || isTelecomPkg(pkg);
                     }
                 } finally {
-                    okRoot.recycle();
+                    root.recycle();
                 }
             }
-            if (!clicked && attempt < 4) {
-                scheduleClickOkAndNotifyClosed(expectedEpoch, attempt + 1, 70L);
+            if (dialogStillOpen && pollAttempt < 5) {
+                scheduleWaitDialogClosed(expectedEpoch, pollAttempt + 1);
                 return;
             }
-            pendingAction = () -> {
-                pendingAction = null;
-                if (MainActivity.isLoopActive() && dialEpoch == expectedEpoch) {
-                    MainActivity.notifyUssdClosed();
-                }
-            };
-            mainHandler.postDelayed(pendingAction, 100L);
+            MainActivity.notifyUssdClosed();
         };
-        mainHandler.postDelayed(pendingAction, delayMs);
+        mainHandler.postDelayed(pendingAction, 20L);
     }
 
     @Override
@@ -530,13 +708,49 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         return false;
     }
 
+    private static boolean isWrongPinPopup(String lower) {
+        if (lower == null || lower.isEmpty()) return false;
+        if (containsAny(lower, new String[]{
+            "incorrect pin", "wrong pin", "invalid pin", "bad pin", "pin error",
+            "pin is wrong", "pin is incorrect", "wrong password", "incorrect password",
+            "pin khalad", "pin qalad", "pinku waa khalad", "pinku waa qalad",
+            "pinka waa khalad", "pinka waa qalad", "pin-ka waa khalad", "pin-ka waa qalad",
+            "pin-kaagu waa khalad", "pin-kaagu waa qalad", "pin kaagu waa khalad", "pin kaagu waa qalad",
+            "pinkaagu waa khalad", "pinkaagu waa qalad",
+            "pinku ma saxna", "pinka ma saxna", "pin-ka ma saxna", "pin ma saxna",
+            "pin-kaagu ma saxna", "pin sax maaha", "pin sax ma aha",
+            "pinku sax maaha", "pinku sax ma aha", "pinku anu sax ahyn", "pin aan sax ahayn",
+            "lambarka sirta ahi waa khalad", "lambarka sirta ahi waa qalad",
+            "lambarka sirta ah waa khalad", "lambarka sirta ah waa qalad",
+            "lambar sirta waa khalad", "lambar sirta waa qalad"
+        })) {
+            return true;
+        }
+        boolean mentionsPin = lower.contains(" pin") || lower.startsWith("pin ")
+            || lower.contains("pin-") || lower.contains("pinka") || lower.contains("pinku")
+            || lower.contains("lambar sir") || lower.contains("lambarka sir") || lower.contains("furaha sir");
+        if (!mentionsPin) return false;
+        return containsAny(lower, new String[]{
+            "khalad", "qalad", "ma saxna", "sax maaha", "sax ma aha",
+            "aan sax", "sax ahayn", "sax ahyn", "wrong", "incorrect", "invalid", "error", "failed"
+        });
+    }
+
     private static boolean isTelecomPkg(String pkg) {
-        return pkg.contains("phone")
+        return pkg.equals("android")
+            || pkg.contains("phone")
             || pkg.contains("telecom")
             || pkg.contains("dialer")
             || pkg.contains("incallui")
             || pkg.contains("telephony")
-            || pkg.contains("stk");
+            || pkg.contains("stk")
+            || pkg.contains("systemui")
+            || pkg.contains("mediatek")
+            || pkg.contains("qti")
+            || pkg.contains("qualcomm")
+            || pkg.contains("transsion")
+            || pkg.contains("ussd")
+            || pkg.contains("mmi");
     }
 
     private static boolean looksLikeEdahabOrUssd(boolean isTelecomPkg, String lower) {
@@ -559,6 +773,15 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             || lower.contains("geli pin")
             || lower.contains("gali pin")
             || lower.contains("pin-kaaga")
+            || lower.contains("pinku")
+            || lower.contains("pinka")
+            || lower.contains("lambarka sirta")
+            || lower.contains("wrong pin")
+            || lower.contains("incorrect pin")
+            || lower.contains("invalid pin")
+            || lower.contains("pin khalad")
+            || lower.contains("pin qalad")
+            || lower.contains("ma saxna")
             || lower.contains("hadhaag")
             || lower.contains("hadhagu")
             || lower.contains("haraag")
@@ -567,7 +790,8 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             || lower.contains("ma hubtaa")
             || lower.contains("fadlan sug")
             || lower.contains("please wait")
-            || lower.contains("khalad");
+            || lower.contains("khalad")
+            || lower.contains("qalad");
         boolean isTelecomError = isTelecomPkg && (
             lower.contains("mmi")
             || lower.contains("ussd")
@@ -890,6 +1114,10 @@ public class MainActivity extends BridgeActivity {
             "if (window.__nuugeOnUssdPopup) window.__nuugeOnUssdPopup(" + quoted + ", " + isTerminal + ");",
             null
         ));
+    }
+
+    public static void clearDialBusy() {
+        dialBusy = false;
     }
 
     public static void notifyUssdClosed() {

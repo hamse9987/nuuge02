@@ -23,7 +23,7 @@ const accessibilityXml = `<?xml version="1.0" encoding="utf-8"?>
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds"
     android:canRetrieveWindowContent="true"
-    android:notificationTimeout="40"
+    android:notificationTimeout="20"
     android:description="@string/nuuge_accessibility_description" />
 `;
 fs.writeFileSync(path.join(XML_DIR, 'nuuge_accessibility_service.xml'), accessibilityXml, 'utf8');
@@ -546,7 +546,11 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             // Safety invariant: evaluate SUCCESS ("ka sarrifatay") before PIN_PROMPT ("ka sarrifanaysaa")
             boolean isSuccess = lower.contains("ka sarrifatay");
             boolean isDailyLimit = !isSuccess && containsAny(lower, new String[]{
-                "xadig", "xaddig", "dirihu wuxuu gaadhay", "daily limit", "limit exceeded", "maximum limit"
+                "xadig", "xaddig", "xadi ", "xaddi", "xadka", "xaddka", "xuduud",
+                "baad gaadhay", "aad gaadhay", "waad gaadhay", "wuxuu gaadhay",
+                "baad gaartay", "aad gaartay", "waad gaartay", "wuxuu gaaray",
+                "dirihu wuxuu gaadhay", "daily limit", "limit exceeded", "maximum limit",
+                "limit reached", "reached limit"
             });
             boolean isNoDollars = !isSuccess && !isDailyLimit && containsAny(lower, new String[]{
                 "kuuguma jir", "kuguma jir", "uguma jir", "kuma jir",
@@ -622,7 +626,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 if (!pinTypedForCurrentDial && !pinRetryInFlight) {
                     cancelPendingAction();
                     pinRetryInFlight = true;
-                    scheduleEnterPinRetry(expectedEpoch, 0, 80L);
+                    scheduleEnterPinRetry(expectedEpoch, 0, 45L);
                 }
                 return;
             }
@@ -721,7 +725,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         if (activeRoot == null) {
             if (attempt < 30) {
                 pinRetryInFlight = true;
-                scheduleEnterPinRetry(expectedEpoch, attempt + 1, 50L);
+                scheduleEnterPinRetry(expectedEpoch, attempt + 1, 40L);
             } else {
                 pinRetryInFlight = false;
             }
@@ -745,7 +749,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             if (editNode == null) {
                 if (attempt < 30) {
                     pinRetryInFlight = true;
-                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 50L);
+                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 40L);
                 } else {
                     pinRetryInFlight = false;
                 }
@@ -766,7 +770,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             if (!okSet) {
                 if (attempt < 30) {
                     pinRetryInFlight = true;
-                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 60L);
+                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 50L);
                 } else {
                     pinRetryInFlight = false;
                 }
@@ -774,7 +778,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             }
             pinTypedForCurrentDial = true;
             pinRetryInFlight = false;
-            scheduleClickSend(expectedEpoch, 0, 100L);
+            scheduleClickSend(expectedEpoch, 0, 60L);
         } finally {
             if (shouldRecycleRoot) {
                 activeRoot.recycle();
@@ -799,7 +803,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo sendRoot = findBestUssdRoot("");
             if (sendRoot == null) {
                 if (attempt < 15) {
-                    scheduleClickSend(expectedEpoch, attempt + 1, 60L);
+                    scheduleClickSend(expectedEpoch, attempt + 1, 50L);
                 } else {
                     pinTypedForCurrentDial = false;
                 }
@@ -831,14 +835,14 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                         }
                         if (!ready) {
                             if (attempt < 12 && !(isPwdAndBlank && attempt >= 3)) {
-                                scheduleClickSend(expectedEpoch, attempt + 1, 80L);
+                                scheduleClickSend(expectedEpoch, attempt + 1, 60L);
                                 return;
                             }
                             if (!isPwdAndBlank) {
                                 // Never submit a wrong/partial PIN — reset and re-enter cleanly
                                 pinTypedForCurrentDial = false;
                                 pinRetryInFlight = true;
-                                scheduleEnterPinRetry(expectedEpoch, 0, 120L);
+                                scheduleEnterPinRetry(expectedEpoch, 0, 80L);
                                 return;
                             }
                         }
@@ -850,7 +854,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 }
                 if (!clicked) {
                     if (attempt < 15) {
-                        scheduleClickSend(expectedEpoch, attempt + 1, 60L);
+                        scheduleClickSend(expectedEpoch, attempt + 1, 50L);
                     } else {
                         pinTypedForCurrentDial = false;
                     }
@@ -935,7 +939,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 pendingAction = null;
                 attemptClickOkAndWaitClose(null, expectedEpoch, attempt + 1);
             };
-            mainHandler.postDelayed(pendingAction, 60L);
+            mainHandler.postDelayed(pendingAction, 45L);
             return;
         }
         scheduleWaitDialogClosed(expectedEpoch, 0);
@@ -993,9 +997,9 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 return;
             }
             boolean dialogStillOpen = isAnyUssdWindowStillOpen();
-            if (dialogStillOpen && pollAttempt < 40) {
-                // If dialog is still visible after 1.5s, try tapping OK once more cleanly
-                if (pollAttempt == 15) {
+            if (dialogStillOpen && pollAttempt < 80) {
+                // If dialog is still visible after ~1.1s, try tapping OK once more cleanly
+                if (pollAttempt == 25) {
                     TreeScan unused = new TreeScan();
                     AccessibilityNodeInfo retryRoot = findBestUssdRoot("", unused);
                     if (retryRoot != null) {
@@ -1012,7 +1016,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 scheduleWaitDialogClosed(expectedEpoch, pollAttempt + 1);
                 return;
             }
-            // Wait 350ms after dialog disappearance so Android Telecom / RIL releases the USSD channel cleanly
+            // Wait 150ms after dialog disappearance so Android Telecom / RIL releases the USSD channel cleanly
             pendingAction = () -> {
                 pendingAction = null;
                 if (!MainActivity.isLoopActive() || dialEpoch != expectedEpoch) {
@@ -1020,9 +1024,9 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 }
                 MainActivity.notifyUssdClosed();
             };
-            mainHandler.postDelayed(pendingAction, 350L);
+            mainHandler.postDelayed(pendingAction, 150L);
         };
-        mainHandler.postDelayed(pendingAction, 100L);
+        mainHandler.postDelayed(pendingAction, 45L);
     }
 
     @Override
@@ -1095,6 +1099,18 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             || lower.contains("ku filan")
             || lower.contains("xadig")
             || lower.contains("xaddig")
+            || lower.contains("xadi ")
+            || lower.contains("xaddi")
+            || lower.contains("xadka")
+            || lower.contains("xaddka")
+            || lower.contains("xuduud")
+            || lower.contains("baad gaadhay")
+            || lower.contains("aad gaadhay")
+            || lower.contains("waad gaadhay")
+            || lower.contains("wuxuu gaadhay")
+            || lower.contains("baad gaartay")
+            || lower.contains("limit reached")
+            || lower.contains("reached limit")
             || lower.contains("dirihu")
             || lower.contains("daily limit")
             || lower.contains("limit exceeded")
@@ -1512,7 +1528,7 @@ public class MainActivity extends BridgeActivity {
     private static volatile boolean dialBusy = false;
     private static volatile long dialStartedAtMs = 0L;
     private static volatile long lastUssdClosedAtMs = 0L;
-    private static final long MIN_INTER_DIAL_COOLDOWN_MS = 400L;
+    private static final long MIN_INTER_DIAL_COOLDOWN_MS = 180L;
     private static PowerManager.WakeLock screenWakeLock = null;
 
     @Override

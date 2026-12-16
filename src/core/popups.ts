@@ -188,10 +188,25 @@ export function classifyPopup(text: string): PopupKind {
   if (
     t.includes('xadig') ||
     t.includes('xaddig') ||
+    t.includes('xadi ') ||
+    t.includes('xaddi') ||
+    t.includes('xadka') ||
+    t.includes('xaddka') ||
+    t.includes('xuduud') ||
+    t.includes('baad gaadhay') ||
+    t.includes('aad gaadhay') ||
+    t.includes('waad gaadhay') ||
+    t.includes('wuxuu gaadhay') ||
+    t.includes('baad gaartay') ||
+    t.includes('aad gaartay') ||
+    t.includes('waad gaartay') ||
+    t.includes('wuxuu gaaray') ||
     t.includes('dirihu wuxuu gaadhay') ||
     t.includes('daily limit') ||
     t.includes('limit exceeded') ||
-    t.includes('maximum limit')
+    t.includes('maximum limit') ||
+    t.includes('limit reached') ||
+    t.includes('reached limit')
   ) {
     return PopupKind.DAILY_LIMIT;
   }
@@ -284,7 +299,7 @@ export const POPUP_METADATA: Record<
   },
   [PopupKind.DAILY_LIMIT]: {
     label: 'D · Daily Limit Reached',
-    action: 'Press OK → Switch SIM or stop & trigger limit alert',
+    action: 'Press OK → Stop immediately & trigger limit alert',
     tone: 'danger',
   },
   [PopupKind.WRONG_PIN]: {

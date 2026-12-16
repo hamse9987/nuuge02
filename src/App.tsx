@@ -615,6 +615,10 @@ export default function App() {
     let nextSim: SimCard | null = null;
     for (let offset = 1; offset < cur.sims.length; offset += 1) {
       const candidate = cur.sims[(currentIdx + offset) % cur.sims.length];
+      const isNonSomtel = /telesom|golis|hormuud|somlink|amtelsom|airtel|safaricom/i.test(
+        candidate.carrier ?? '',
+      );
+      if (isNonSomtel) continue;
       const candidateCount = updatedCounts[simDayKey(candidate.subId, day)] ?? 0;
       if (candidateCount < DAILY_LIMIT) {
         nextSim = candidate;
@@ -735,7 +739,7 @@ export default function App() {
       return;
     }
     if (hasNativeAndroidBridge() && window.NuugeAndroid?.isUssdBusy?.()) {
-      if (pendingDialTimerRef.current === null && busyWaitAttemptsRef.current < 32) {
+      if (pendingDialTimerRef.current === null && busyWaitAttemptsRef.current < 50) {
         busyWaitAttemptsRef.current += 1;
         const expectedDialId = activeDialIdRef.current;
         pendingDialTimerRef.current = window.setTimeout(() => {
@@ -748,7 +752,7 @@ export default function App() {
             return;
           }
           dialExchangerAt(exchangerIdx, sim, triesSoFar, statusNote);
-        }, 250);
+        }, 120);
       }
       return;
     }
@@ -812,7 +816,7 @@ export default function App() {
           return;
         }
         dialExchangerAt(exchangerIdx, activeSim, triesSoFar, statusNote);
-      }, 300);
+      }, 150);
       return;
     }
 
@@ -880,7 +884,7 @@ export default function App() {
         closeFallbackTimerRef.current = null;
         if (activeDialIdRef.current !== expectedDialId) return;
         proceedToScheduledDial();
-      }, 350);
+      }, 120);
       return;
     }
 
@@ -915,7 +919,7 @@ export default function App() {
     sim: SimCard,
     triesSoFar: number,
     statusNote: string,
-    delayMs = 450,
+    delayMs = 150,
   ) => {
     if (pendingDialTimerRef.current !== null) {
       window.clearTimeout(pendingDialTimerRef.current);
@@ -959,12 +963,12 @@ export default function App() {
       proceedToScheduledDial();
       return;
     }
-    // Wait up to 4.5s for Android Accessibility to confirm the USSD pop-up fully dismissed
+    // Wait up to 4.0s for Android Accessibility to confirm the USSD pop-up fully dismissed
     closeFallbackTimerRef.current = window.setTimeout(() => {
       closeFallbackTimerRef.current = null;
       if (activeDialIdRef.current !== expectedDialId) return;
       proceedToScheduledDial();
-    }, 4500);
+    }, 4000);
   };
 
   const processRealUssdResponse = (
@@ -1054,7 +1058,7 @@ export default function App() {
           activeSim,
           curLoop.tries,
           `OK pressed on ${tixId}. Repeating ${exchangeCode(num, curState.amount)}...`,
-          450,
+          150,
         );
         return;
       }
@@ -1116,7 +1120,7 @@ export default function App() {
             switched,
             curLoop.tries,
             `SIM ${activeSim.slot} hit ${DAILY_LIMIT}/${DAILY_LIMIT}. Switched to ${switched.label} (same PIN) & dialing ${exchangeCode(num, curState.amount)}...`,
-            550,
+            220,
           );
           return;
         }
@@ -1136,7 +1140,7 @@ export default function App() {
         activeSim,
         curLoop.tries,
         `Bought ${tixId} (${nextCount}/${DAILY_LIMIT}). Repeating ${exchangeCode(num, curState.amount)}...`,
-        450,
+        150,
       );
       return;
     }
@@ -1158,29 +1162,30 @@ export default function App() {
         activeSim,
         curLoop.tries,
         `${prettyNumber(num)} has no sufficient balance. Switching to ${prettyNumber(numbers[nextIdx])}...`,
-        450,
+        150,
       );
       return;
     }
 
     if (kind === PopupKind.DAILY_LIMIT) {
       setRawUssdResponse('');
-      const switched = tryAutoSwitchSim(activeSim.subId, true);
-      if (switched) {
-        if (curLoop.stopping) {
-          stopLoop('Stopped by user', false);
-          return;
-        }
-        scheduleNextDial(
-          safeIndex,
-          switched,
-          curLoop.tries,
-          `SIM limit reached. Switching to ${switched.label} (same PIN) & dialing ${exchangeCode(num, curState.amount)}...`,
-          550,
-        );
-      } else {
-        stopLoop(getLimitStopMessage(), true, true);
-      }
+      const dayKey = simDayKey(activeSim.subId);
+      const nextCounts = { ...curState.countsBySimDay, [dayKey]: DAILY_LIMIT };
+      const limitLog: LogEntry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        at: Date.now(),
+        tag: 'ussd',
+        level: 'warn',
+        message: `Carrier limit popup on ${activeSim.label}: "${scrubPinFromLog(trimmedText || LIMIT_ALERT_SOMALI, curState.pinSaved)}" — stopped immediately.`,
+      };
+      const updatedLimitState: PersistedState = {
+        ...curState,
+        countsBySimDay: nextCounts,
+        logs: [limitLog, ...curState.logs].slice(0, 150),
+      };
+      stateRef.current = updatedLimitState;
+      setState(updatedLimitState);
+      stopLoop(LIMIT_ALERT_SOMALI, true, true);
       return;
     }
 
@@ -1218,7 +1223,7 @@ export default function App() {
         activeSim,
         curLoop.tries,
         `Error cleared (OK) on ${prettyNumber(num)}. Re-dialing ${exchangeCode(num, curState.amount)}...`,
-        650,
+        300,
       );
       return;
     }
@@ -1238,7 +1243,7 @@ export default function App() {
       activeSim,
       curLoop.tries,
       `Pop-up closed (OK). Re-dialing ${exchangeCode(num, curState.amount)}...`,
-      550,
+      220,
     );
   };
 
@@ -2148,7 +2153,7 @@ export default function App() {
                           Auto-switch SIM on limit
                         </div>
                         <div className="text-xs text-[var(--text-muted)]">
-                          Switches to next SIM on company limit; stops if all SIMs reach limit
+                          Switches to next SIM at {DAILY_LIMIT}/{DAILY_LIMIT}; stops immediately if carrier sends limit message
                         </div>
                       </div>
                     </div>

@@ -103,22 +103,36 @@ fs.writeFileSync(MANIFEST_PATH, manifest, 'utf8');
 const accessibilityServiceJava = `package ${APP_ID};
 
 import android.accessibilityservice.AccessibilityService;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.WindowManager;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.widget.Button;
 
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
 public class NuugeUssdAccessibilityService extends AccessibilityService {
     private static final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private static WeakReference<NuugeUssdAccessibilityService> serviceRef = new WeakReference<>(null);
     private static Runnable pendingAction = null;
     private static String lastText = "";
     private static long lastHandledAt = 0L;
     private static boolean pinTypedForCurrentDial = false;
+
+    private Button stopOverlayButton = null;
+    private boolean overlayAttached = false;
 
     private static void cancelPendingAction() {
         if (pendingAction != null) {
@@ -134,11 +148,133 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         pinTypedForCurrentDial = false;
     }
 
+    public static void syncLoopState(boolean active, int buysCount) {
+        mainHandler.post(() -> {
+            NuugeUssdAccessibilityService svc = serviceRef.get();
+            if (svc == null) return;
+            svc.setKeyboardHidden(active);
+            if (active) {
+                svc.showOrUpdateOverlay(buysCount);
+            } else {
+                svc.hideOverlayInternal();
+            }
+        });
+    }
+
+    @Override
+    protected void onServiceConnected() {
+        super.onServiceConnected();
+        serviceRef = new WeakReference<>(this);
+        if (MainActivity.isLoopActive()) {
+            setKeyboardHidden(true);
+            showOrUpdateOverlay(MainActivity.getSessionBuys());
+        }
+    }
+
+    @Override
+    public boolean onUnbind(Intent intent) {
+        cancelPendingAction();
+        hideOverlayInternal();
+        setKeyboardHidden(false);
+        serviceRef = new WeakReference<>(null);
+        return super.onUnbind(intent);
+    }
+
+    @Override
+    public void onDestroy() {
+        cancelPendingAction();
+        hideOverlayInternal();
+        setKeyboardHidden(false);
+        serviceRef = new WeakReference<>(null);
+        super.onDestroy();
+    }
+
+    private void setKeyboardHidden(boolean hidden) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                getSoftKeyboardController().setShowMode(
+                    hidden ? AccessibilityService.SHOW_MODE_HIDDEN : AccessibilityService.SHOW_MODE_AUTO
+                );
+            } catch (Exception ignored) {
+                // Ignore if device restricts soft keyboard mode
+            }
+        }
+    }
+
+    private int dp(int value) {
+        return (int) TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value,
+            getResources().getDisplayMetrics()
+        );
+    }
+
+    private void showOrUpdateOverlay(int buysCount) {
+        try {
+            WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+            if (wm == null) return;
+            String label = "\u25A0  STOP \u00B7 " + Math.max(0, buysCount);
+            if (stopOverlayButton == null) {
+                Button btn = new Button(this);
+                btn.setTextColor(Color.WHITE);
+                btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f);
+                btn.setAllCaps(false);
+                btn.setMinWidth(0);
+                btn.setMinHeight(0);
+                btn.setMinimumWidth(0);
+                btn.setMinimumHeight(0);
+                btn.setPadding(dp(20), dp(10), dp(20), dp(10));
+                GradientDrawable bg = new GradientDrawable();
+                bg.setColor(Color.parseColor("#DC2626"));
+                bg.setCornerRadius(dp(24));
+                bg.setStroke(dp(1), Color.parseColor("#FCA5A5"));
+                btn.setBackground(bg);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                    btn.setElevation(dp(8));
+                }
+                btn.setOnClickListener(v -> MainActivity.stopFromNativeOverlay());
+                stopOverlayButton = btn;
+            }
+            stopOverlayButton.setText(label);
+            if (!overlayAttached) {
+                WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                );
+                params.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
+                params.y = dp(42);
+                wm.addView(stopOverlayButton, params);
+                overlayAttached = true;
+            }
+        } catch (Exception ignored) {
+            // Ignore if OEM blocks overlay attachment
+        }
+    }
+
+    private void hideOverlayInternal() {
+        try {
+            if (overlayAttached && stopOverlayButton != null) {
+                WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+                if (wm != null) {
+                    wm.removeViewImmediate(stopOverlayButton);
+                }
+            }
+        } catch (Exception ignored) {
+            // Ignore detach errors
+        } finally {
+            overlayAttached = false;
+        }
+    }
+
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null || !MainActivity.isLoopActive()) {
             return;
         }
+        setKeyboardHidden(true);
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) {
             return;
@@ -192,10 +328,11 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 cancelPendingAction();
                 MainActivity.deliverUssdPopup(joined);
 
-                // Step 1: wait calmly (~550ms) for the PIN prompt dialog & EditText to finish appearing before typing PIN
+                // Step 1: wait calmly (~550ms) for the PIN prompt dialog & EditText to finish appearing before typing PIN without opening soft keyboard
                 pendingAction = () -> {
                     pendingAction = null;
                     if (!MainActivity.isLoopActive()) return;
+                    setKeyboardHidden(true);
                     AccessibilityNodeInfo activeRoot = getRootInActiveWindow();
                     if (activeRoot == null) return;
                     try {
@@ -210,11 +347,13 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                         AccessibilityNodeInfo editNode = findEditText(activeRoot);
                         if (editNode != null) {
                             try {
-                                editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-                                editNode.performAction(AccessibilityNodeInfo.ACTION_CLICK);
                                 Bundle args = new Bundle();
                                 args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, curPin);
-                                editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                                boolean okSet = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                                if (!okSet) {
+                                    editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+                                    editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                                }
                             } finally {
                                 if (editNode != activeRoot) {
                                     editNode.recycle();
@@ -224,6 +363,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                             pendingAction = () -> {
                                 pendingAction = null;
                                 if (!MainActivity.isLoopActive()) return;
+                                setKeyboardHidden(true);
                                 AccessibilityNodeInfo sendRoot = getRootInActiveWindow();
                                 if (sendRoot == null) return;
                                 try {
@@ -420,6 +560,7 @@ import android.telecom.TelecomManager;
 import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
 import android.text.TextUtils;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebView;
 
@@ -444,6 +585,7 @@ public class MainActivity extends BridgeActivity {
     private static WeakReference<MainActivity> activeRef = new WeakReference<>(null);
     private static volatile String activePin = "";
     private static volatile boolean loopActive = false;
+    private static volatile int sessionBuys = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -465,6 +607,9 @@ public class MainActivity extends BridgeActivity {
     public void onDestroy() {
         activePin = "";
         loopActive = false;
+        sessionBuys = 0;
+        NuugeUssdAccessibilityService.resetLastHandled();
+        NuugeUssdAccessibilityService.syncLoopState(false, 0);
         super.onDestroy();
     }
 
@@ -483,12 +628,56 @@ public class MainActivity extends BridgeActivity {
         ));
     }
 
+    private void hideSoftKeyboard() {
+        runOnUiThread(() -> {
+            try {
+                InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null && getBridge() != null && getBridge().getWebView() != null) {
+                    imm.hideSoftInputFromWindow(getBridge().getWebView().getWindowToken(), 0);
+                }
+                if (imm != null && getCurrentFocus() != null) {
+                    imm.hideSoftInputFromWindow(getCurrentFocus().getWindowToken(), 0);
+                }
+            } catch (Exception ignored) {
+                // Ignore IME errors
+            }
+        });
+    }
+
     public static boolean isLoopActive() {
         return loopActive;
     }
 
     public static String getActivePin() {
         return activePin;
+    }
+
+    public static int getSessionBuys() {
+        return sessionBuys;
+    }
+
+    public static void stopFromNativeOverlay() {
+        activePin = "";
+        loopActive = false;
+        sessionBuys = 0;
+        NuugeUssdAccessibilityService.resetLastHandled();
+        NuugeUssdAccessibilityService.syncLoopState(false, 0);
+        MainActivity act = activeRef.get();
+        if (act == null) return;
+        if (act.getBridge() != null && act.getBridge().getWebView() != null) {
+            WebView wv = act.getBridge().getWebView();
+            wv.post(() -> wv.evaluateJavascript(
+                "if (window.__nuugeStopFromNative) window.__nuugeStopFromNative();",
+                null
+            ));
+        }
+        try {
+            Intent intent = new Intent(act, MainActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            act.startActivity(intent);
+        } catch (Exception ignored) {
+            // Ignore foreground bring error
+        }
     }
 
     public static void deliverUssdPopup(String rawText) {
@@ -603,10 +792,22 @@ public class MainActivity extends BridgeActivity {
             if (pin == null || pin.trim().isEmpty()) {
                 activePin = "";
                 loopActive = false;
+                sessionBuys = 0;
                 NuugeUssdAccessibilityService.resetLastHandled();
+                NuugeUssdAccessibilityService.syncLoopState(false, 0);
             } else {
                 activePin = pin.trim();
                 loopActive = true;
+                hideSoftKeyboard();
+                NuugeUssdAccessibilityService.syncLoopState(true, sessionBuys);
+            }
+        }
+
+        @JavascriptInterface
+        public void updateSessionBuys(int buys) {
+            sessionBuys = Math.max(0, buys);
+            if (loopActive) {
+                NuugeUssdAccessibilityService.syncLoopState(true, sessionBuys);
             }
         }
 
@@ -688,7 +889,9 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public boolean dialUssd(String ussdCode, int subId) {
             if (ussdCode == null || ussdCode.trim().isEmpty()) return false;
+            hideSoftKeyboard();
             NuugeUssdAccessibilityService.resetLastHandled();
+            NuugeUssdAccessibilityService.syncLoopState(true, sessionBuys);
             Uri uri = Uri.fromParts("tel", ussdCode.trim(), null);
             boolean canCall = hasCallPermission();
             if (canCall) {

@@ -52,6 +52,7 @@ import {
   sendRealAndroidNotification,
   setNativeAndroidSessionPin,
   syncNativeAndroidPermissions,
+  updateNativeAndroidSessionBuys,
 } from './hooks/useAndroidBridge';
 import {
   exchangeCode,
@@ -171,6 +172,7 @@ export default function App() {
   const pendingDialTimerRef = useRef<number | null>(null);
   const waitingNextDialRef = useRef(false);
   const onUssdPopupRef = useRef<(rawText: string) => void>(() => {});
+  const onNativeStopRef = useRef<() => void>(() => {});
 
   const navigate = (path: string) => {
     setRoute(path);
@@ -249,9 +251,12 @@ export default function App() {
     window.addEventListener('nuuge-permissions-updated', onNativePermissionsUpdated);
     document.addEventListener('visibilitychange', onFocusOrVisible);
 
-    // Register global hook for native Android AccessibilityService WebView host
+    // Register global hooks for native Android AccessibilityService WebView host
     window.__nuugeOnUssdPopup = (rawText: string) => {
       onUssdPopupRef.current(rawText);
+    };
+    window.__nuugeStopFromNative = () => {
+      onNativeStopRef.current();
     };
 
     syncAndroidDeviceState();
@@ -283,6 +288,7 @@ export default function App() {
       window.removeEventListener('nuuge-permissions-updated', onNativePermissionsUpdated);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
       delete window.__nuugeOnUssdPopup;
+      delete window.__nuugeStopFromNative;
       if (pendingDialTimerRef.current !== null) {
         window.clearTimeout(pendingDialTimerRef.current);
         pendingDialTimerRef.current = null;
@@ -674,6 +680,12 @@ export default function App() {
     const num = curLoop.activeNumber ?? numbers[safeIndex];
     const kind = explicitKind ?? classifyPopup(rawText);
     const trimmedText = rawText.trim();
+    const parsedBal = trimmedText ? parseReceipt(trimmedText).balance : null;
+    if (parsedBal !== null && parsedBal !== curState.lastBalance) {
+      const updatedBalState = { ...curState, lastBalance: parsedBal };
+      stateRef.current = updatedBalState;
+      setState((prev) => ({ ...prev, lastBalance: parsedBal }));
+    }
 
     if (kind === PopupKind.PIN_PROMPT) {
       setLoop((prev) => ({
@@ -747,6 +759,7 @@ export default function App() {
         sessionBuys: nextSessionBuys,
         boughtFlash: true,
       }));
+      updateNativeAndroidSessionBuys(nextSessionBuys);
       setRawUssdResponse('');
 
       void sendRealAndroidNotification(
@@ -937,6 +950,10 @@ export default function App() {
       }
     }
 
+    if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    updateNativeAndroidSessionBuys(0);
     setNativeAndroidSessionPin(state.pinSaved);
     appendLog(
       'loop',
@@ -949,6 +966,12 @@ export default function App() {
   const handleRequestStop = () => {
     if (!loop.running || loop.stopping) return;
     stopLoop('Stopped by user', false);
+  };
+
+  onNativeStopRef.current = () => {
+    if (loopRef.current.running) {
+      stopLoop('Stopped by user', false);
+    }
   };
 
   const handleSaveExchanger = (nineDigits: string) => {
@@ -1014,8 +1037,8 @@ export default function App() {
   ];
 
   return (
-    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] pb-24 lg:pb-16">
-      {/* Strict 3-Zone Mobile & Desktop Top Bar */}
+    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)] pb-12">
+      {/* Strict 3-Zone Mobile & Desktop Top Bar + Sticky Top Start/Stop Control */}
       <header className="sticky top-0 z-30 bg-[var(--bg-surface)]/95 backdrop-blur-md eco-no-blur border-b border-[var(--border-hairline)]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
           <button
@@ -1048,20 +1071,6 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            {loop.running && (
-              <button
-                type="button"
-                disabled={loop.stopping}
-                onClick={handleRequestStop}
-                className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-xl bg-[var(--danger)] text-white text-xs font-bold hover:opacity-90 active:scale-[0.98] disabled:opacity-50 whitespace-nowrap shrink-0"
-              >
-                <Square className="w-3.5 h-3.5 fill-current shrink-0" />
-                <span>{loop.stopping ? 'Stopping...' : 'Stop'}</span>
-                <span className="px-1.5 py-0.5 rounded-md bg-black/25 font-mono-tabular text-[11px] font-extrabold">
-                  {loop.sessionBuys} · {countToday}/{DAILY_LIMIT}
-                </span>
-              </button>
-            )}
             <button
               type="button"
               onClick={() => setState((prev) => ({ ...prev, ecoMode: !prev.ecoMode }))}
@@ -1116,6 +1125,37 @@ export default function App() {
               {item.label}
             </button>
           ))}
+        </div>
+
+        {/* Single Top Start / Stop Bar */}
+        <div className="border-t border-[var(--border-hairline)] px-4 sm:px-6 py-2 bg-[var(--bg-surface)]">
+          <div className="max-w-7xl mx-auto">
+            <button
+              type="button"
+              disabled={loop.stopping || startingBusy}
+              onClick={loop.running ? handleRequestStop : handleStart}
+              className={`w-full h-11 rounded-xl font-display text-sm font-bold text-white flex items-center justify-center gap-2 transition-all active:scale-[0.99] disabled:opacity-50 px-4 ${
+                loop.running
+                  ? 'bg-[var(--danger)] hover:opacity-90'
+                  : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)]'
+              }`}
+            >
+              {loop.running ? (
+                <>
+                  <Square className="w-4 h-4 fill-current shrink-0" />
+                  <span>{loop.stopping ? 'Stopping...' : 'Stop'}</span>
+                  <span className="px-2 py-0.5 rounded-md bg-black/20 font-mono-tabular text-xs font-extrabold">
+                    {loop.sessionBuys}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-4 h-4 fill-current shrink-0" />
+                  <span>{startingBusy ? 'Verifying...' : 'Start buying'}</span>
+                </>
+              )}
+            </button>
+          </div>
         </div>
       </header>
 
@@ -1317,39 +1357,7 @@ export default function App() {
         )}
 
         {/* SECTION 1: OPERATE INSTRUMENT, EXCHANGERS, SETUP & RECENT BUYS */}
-        <section id="section-instrument" className="scroll-mt-20 space-y-4">
-          {/* Top Start / Stop CTA with Live Buy Count */}
-          <button
-            type="button"
-            disabled={loop.stopping || startingBusy}
-            onClick={loop.running ? handleRequestStop : handleStart}
-            className={`w-full h-13 rounded-2xl font-display text-sm sm:text-base font-bold text-white flex items-center justify-center gap-2.5 transition-all active:scale-[0.99] disabled:opacity-50 px-4 ${
-              loop.running
-                ? 'bg-[var(--danger)] hover:opacity-90'
-                : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)]'
-            }`}
-          >
-            {loop.running ? (
-              <>
-                <Square className="w-4 h-4 fill-current shrink-0" />
-                <span>{loop.stopping ? 'Stopping...' : 'Stop buying'}</span>
-                <span className="px-2.5 py-0.5 rounded-lg bg-black/20 font-mono-tabular text-xs font-extrabold">
-                  {loop.sessionBuys} {loop.sessionBuys === 1 ? 'buy' : 'buys'} · {countToday}/{DAILY_LIMIT}
-                </span>
-              </>
-            ) : (
-              <>
-                <Play className="w-4 h-4 fill-current shrink-0" />
-                <span>
-                  {startingBusy ? 'Verifying account...' : 'Start buying'}
-                </span>
-                <span className="px-2.5 py-0.5 rounded-lg bg-black/15 font-mono-tabular text-xs font-bold">
-                  {countToday}/{DAILY_LIMIT}
-                </span>
-              </>
-            )}
-          </button>
-
+        <section id="section-instrument" className="scroll-mt-28">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
             <div className="lg:col-span-7 space-y-6">
               <div className="bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-2xl p-6 space-y-6">
@@ -1454,11 +1462,11 @@ export default function App() {
                   </span>
                 </div>
 
-                {loop.running && (
+                {loop.running && !hasNativeAndroidBridge() && (
                   <div className="rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] p-4 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-[var(--accent-primary)]">
-                        Real Android USSD · {hasNativeAndroidBridge() ? 'Native APK' : 'Android Dialer'}
+                        Real Android USSD · Android Dialer
                       </span>
                       <button
                         type="button"
@@ -1762,34 +1770,6 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="hidden lg:block">
-                <button
-                  type="button"
-                  disabled={loop.stopping || startingBusy}
-                  onClick={loop.running ? handleRequestStop : handleStart}
-                  className={`w-full h-14 rounded-2xl font-display text-base font-bold text-white flex items-center justify-center gap-2.5 transition-all active:scale-[0.99] disabled:opacity-50 px-4 ${
-                    loop.running
-                      ? 'bg-[var(--danger)] hover:opacity-90'
-                      : 'bg-[var(--accent-primary)] hover:bg-[var(--accent-hover)]'
-                  }`}
-                >
-                  {loop.running ? (
-                    <>
-                      <Square className="w-4 h-4 fill-current shrink-0" />
-                      <span>{loop.stopping ? 'Stopping after last answer...' : 'Stop buying'}</span>
-                      <span className="px-2.5 py-0.5 rounded-lg bg-black/20 font-mono-tabular text-xs font-extrabold">
-                        {loop.sessionBuys} {loop.sessionBuys === 1 ? 'buy' : 'buys'} · {countToday}/{DAILY_LIMIT}
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      <Play className="w-4 h-4 fill-current" />
-                      {startingBusy ? 'Verifying account...' : 'Start buying'}
-                    </>
-                  )}
-                </button>
-              </div>
-
               <div className="bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-2xl overflow-hidden">
                 <div className="px-6 py-4 border-b border-[var(--border-hairline)] flex items-center justify-between">
                   <h2 className="font-display text-base font-bold text-[var(--text-primary)]">
@@ -1875,35 +1855,6 @@ export default function App() {
           <UssdTesterView />
         </section>
       </main>
-
-      {/* Mobile Sticky Bottom Start/Stop Thumb CTA (< 15% viewport height) */}
-      <div className="lg:hidden fixed bottom-0 left-0 right-0 z-40 px-4 py-3 bg-[var(--bg-surface)]/95 backdrop-blur-md eco-no-blur border-t border-[var(--border-hairline)]">
-        <button
-          type="button"
-          disabled={loop.stopping || startingBusy}
-          onClick={loop.running ? handleRequestStop : handleStart}
-          className={`w-full h-12 rounded-xl font-display text-sm font-bold text-white flex items-center justify-center gap-2 transition-transform active:scale-[0.98] disabled:opacity-50 px-3 ${
-            loop.running ? 'bg-[var(--danger)]' : 'bg-[var(--accent-primary)]'
-          }`}
-        >
-          {loop.running ? (
-            <>
-              <Square className="w-4 h-4 fill-current shrink-0" />
-              <span>{loop.stopping ? 'Stopping...' : 'Stop'}</span>
-              <span className="px-2 py-0.5 rounded-lg bg-black/20 font-mono-tabular text-xs font-extrabold">
-                {loop.sessionBuys} {loop.sessionBuys === 1 ? 'buy' : 'buys'} · {countToday}/{DAILY_LIMIT}
-              </span>
-            </>
-          ) : (
-            <>
-              <Play className="w-4 h-4 fill-current" />
-              {startingBusy
-                ? 'Verifying...'
-                : `Start buying · ${countToday}/${DAILY_LIMIT}`}
-            </>
-          )}
-        </button>
-      </div>
 
       {/* Edit Sheets */}
       {sheet === 'amount' && (

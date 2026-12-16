@@ -10,6 +10,7 @@ export interface NuugeAndroidNativeBridge {
   hasAccessibilityEnabled?: () => boolean;
   openAccessibilitySettings?: () => void;
   setSessionPin?: (pin: string) => void;
+  updateSessionBuys?: (buys: number) => void;
   showNotification?: (title: string, body: string) => void;
   dialUssd?: (ussdCode: string, subId: number) => boolean;
   getSimsJson?: () => string;
@@ -19,6 +20,7 @@ declare global {
   interface Window {
     NuugeAndroid?: NuugeAndroidNativeBridge;
     __nuugeOnUssdPopup?: (rawText: string) => void;
+    __nuugeStopFromNative?: () => void;
     Capacitor?: {
       isNativePlatform?: () => boolean;
       getPlatform?: () => string;
@@ -227,6 +229,14 @@ export function syncNativeAndroidPermissions(current: PermissionState): Permissi
 export function setNativeAndroidSessionPin(pin: string): void {
   try {
     window.NuugeAndroid?.setSessionPin?.(pin);
+  } catch {
+    // Ignore when native bridge is absent
+  }
+}
+
+export function updateNativeAndroidSessionBuys(buys: number): void {
+  try {
+    window.NuugeAndroid?.updateSessionBuys?.(buys);
   } catch {
     // Ignore when native bridge is absent
   }

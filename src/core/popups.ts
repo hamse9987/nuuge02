@@ -27,7 +27,10 @@ const WHITESPACE = /[\s\u00A0\u2007\u202F]+/g;
 const RUNNING_RE = /ussd code running|running…|running\.\.\.|please wait|fadlan sug|sending\.\.\.|dialing/;
 const TIX_RE = /tix\s*:\s*([a-z0-9][a-z0-9.]*[a-z0-9])/i;
 const BOUGHT_RE = /sarrifatay\s+([\d,]+)\s*shilling/i;
-const BALANCE_RE = /hadh\w*gu\s+waa\s+([\d,]+)/i;
+const BALANCE_PATTERNS = [
+  /(?:hadh\w*|haraag\w*|kuu\s+hadhay|ku\s+hadhay|balance)(?:[^0-9$\n]{0,28})?(?:waa|is|:|=)\s*(?:slsh|sh\.?|shilling\w*)?\s*([\d,]+)(?!\s*(?:\$|usd|dollar))/gi,
+  /(?:waxaa?\s+)?(?:kuu|ku)\s+hadhay\s*(?:waa|:|=)?\s*(?:slsh|sh\.?|shilling\w*)?\s*([\d,]+)(?!\s*(?:\$|usd|dollar))/gi,
+];
 
 export function normalizePopupText(text: string): string {
   return text.toLowerCase().replace(WHITESPACE, ' ').trim();
@@ -64,15 +67,36 @@ function parseWhole(raw: string | undefined): number | null {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
 }
 
+function parseBalance(text: string): number | null {
+  let fallback: number | null = null;
+  for (const pattern of BALANCE_PATTERNS) {
+    pattern.lastIndex = 0;
+    for (const match of text.matchAll(pattern)) {
+      const full = match[0] ?? '';
+      const rawNum = match[1];
+      const idx = match.index ?? 0;
+      const prefixTail = full.slice(0, full.length - (rawNum?.length ?? 0)).trimEnd();
+      if (prefixTail.endsWith('$')) continue;
+      const val = parseWhole(rawNum);
+      if (val === null) continue;
+      const after = text.slice(idx + full.length, idx + full.length + 18).toLowerCase();
+      if (/shilling|slsh|\bsh\.?/.test(full.toLowerCase() + after)) {
+        return val;
+      }
+      if (fallback === null) fallback = val;
+    }
+  }
+  return fallback;
+}
+
 export function parseReceipt(text: string): BuyReceipt {
   const latest = latestMessage(text);
   const tixMatch = latest.match(TIX_RE);
   const boughtMatch = latest.match(BOUGHT_RE);
-  const balanceMatch = latest.match(BALANCE_RE);
   return {
     tix: tixMatch?.[1] ? tixMatch[1].toUpperCase() : null,
     shillings: parseWhole(boughtMatch?.[1]),
-    balance: parseWhole(balanceMatch?.[1]),
+    balance: parseBalance(latest),
   };
 }
 

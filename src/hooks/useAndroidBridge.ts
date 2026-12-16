@@ -13,13 +13,17 @@ export interface NuugeAndroidNativeBridge {
   updateSessionBuys?: (buys: number) => void;
   showNotification?: (title: string, body: string) => void;
   dialUssd?: (ussdCode: string, subId: number) => boolean;
+  isUssdBusy?: () => boolean;
   getSimsJson?: () => string;
+  getDeviceId?: () => string;
+  getDeviceName?: () => string;
 }
 
 declare global {
   interface Window {
     NuugeAndroid?: NuugeAndroidNativeBridge;
-    __nuugeOnUssdPopup?: (rawText: string) => void;
+    __nuugeOnUssdPopup?: (rawText: string, isTerminal?: boolean) => void;
+    __nuugeOnUssdClosed?: () => void;
     __nuugeStopFromNative?: () => void;
     Capacitor?: {
       isNativePlatform?: () => boolean;
@@ -250,6 +254,22 @@ export function readNativeAndroidSims(): SimCard[] | null {
     return Array.isArray(parsed) && parsed.length > 0 ? (parsed as SimCard[]) : null;
   } catch {
     return null;
+  }
+}
+
+export function readNativeAndroidDeviceInfo(): {
+  deviceId: string | null;
+  deviceName: string | null;
+} {
+  try {
+    const rawId = window.NuugeAndroid?.getDeviceId?.()?.trim() ?? '';
+    const rawName = window.NuugeAndroid?.getDeviceName?.()?.trim() ?? '';
+    return {
+      deviceId: rawId.length >= 8 ? rawId.slice(0, 80) : null,
+      deviceName: rawName.length > 0 ? rawName.slice(0, 80) : null,
+    };
+  } catch {
+    return { deviceId: null, deviceName: null };
   }
 }
 

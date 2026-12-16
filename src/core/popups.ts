@@ -21,15 +21,81 @@ export interface BuyReceipt {
 }
 
 export const LIMIT_ALERT_SOMALI = 'lambarkan xaddigii wuu gaadhee iska badal';
+export const ALL_SIMS_LIMIT_ALERT_SOMALI =
+  'Labada kaadhba (ama dhammaan kaadhadhku) waxay gaadheen xadiga shirkadda — shaqadii waa la joojiyay.';
 
 const STACK_SEPARATOR = /\s*-{6,}\s*/;
 const WHITESPACE = /[\s\u00A0\u2007\u202F]+/g;
-const RUNNING_RE = /ussd code running|running…|running\.\.\.|please wait|fadlan sug|sending\.\.\.|dialing/;
+const RUNNING_RE =
+  /ussd code running|running…|running\.\.\.|please wait|fadlan sug|sending|dialing|calling|connecting|processing/;
 const TIX_RE = /tix\s*:\s*([a-z0-9][a-z0-9.]*[a-z0-9])/i;
 const BOUGHT_RE = /sarrifatay\s+([\d,]+)\s*shilling/i;
 const BALANCE_PATTERNS = [
   /(?:hadh\w*|haraag\w*|kuu\s+hadhay|ku\s+hadhay|balance)(?:[^0-9$\n]{0,28})?(?:waa|is|:|=)\s*(?:slsh|sh\.?|shilling\w*)?\s*([\d,]+)(?!\s*(?:\$|usd|dollar))/gi,
   /(?:waxaa?\s+)?(?:kuu|ku)\s+hadhay\s*(?:waa|:|=)?\s*(?:slsh|sh\.?|shilling\w*)?\s*([\d,]+)(?!\s*(?:\$|usd|dollar))/gi,
+];
+
+const NO_DOLLARS_PHRASES = [
+  'kuuguma jir',
+  'kuguma jir',
+  'uguma jir',
+  'kuma jir',
+  'kufilan uguma',
+  'ku filan uguma',
+  'kufilan kuma',
+  'ku filan kuma',
+  'hadha kufilan',
+  'hadhaa kufilan',
+  'hadha ku filan',
+  'hadhaa ku filan',
+  'haraa kufilan',
+  'haraa ku filan',
+  'haraaga ku filan',
+  'hadhaaga ku filan',
+  'kuma filna',
+  'insufficient',
+  'not enough',
+];
+
+const ERROR_PHRASES = [
+  'connection problem',
+  'invalid mmi',
+  'mmi',
+  'network error',
+  'unable to process',
+  'request failed',
+  'ussd failed',
+  'timed out',
+  'timeout',
+  'khalad',
+  'error',
+  'failed',
+  'try again',
+  'isku day',
+  'waa la diiday',
+  'rejected',
+  'cancelled',
+  'canceled',
+  'incorrect pin',
+  'wrong pin',
+  'invalid pin',
+  'not valid',
+  'invalid',
+  'mashquul',
+  'service unavailable',
+  'no service',
+  'not registered',
+];
+
+const WRONG_PIN_PHRASES = [
+  'incorrect pin',
+  'wrong pin',
+  'invalid pin',
+  'pin khalad',
+  'pin-kaagu waa khalad',
+  'pin kaagu waa khalad',
+  'lambarka sirta ahi waa khalad',
+  'pin-ka waa khalad',
 ];
 
 export function normalizePopupText(text: string): string {
@@ -44,19 +110,43 @@ export function latestMessage(text: string): string {
   return text.trim();
 }
 
+export function isWrongPinError(text: string): boolean {
+  const t = normalizePopupText(latestMessage(text));
+  if (!t) return false;
+  return WRONG_PIN_PHRASES.some((p) => t.includes(p));
+}
+
 export function classifyPopup(text: string): PopupKind {
   const t = normalizePopupText(latestMessage(text));
   if (!t) return PopupKind.UNKNOWN;
   if (t.includes('ka sarrifatay')) return PopupKind.SUCCESS;
-  if (t.includes('ka sarrifanaysaa')) return PopupKind.PIN_PROMPT;
-  if (t.includes('kuuguma jiro')) return PopupKind.NO_DOLLARS;
-  if (t.includes('xadiga lacagta') || t.includes('dirihu wuxuu gaadhay')) {
+  if (
+    t.includes('xadig') ||
+    t.includes('xaddig') ||
+    t.includes('dirihu wuxuu gaadhay') ||
+    t.includes('daily limit') ||
+    t.includes('limit exceeded') ||
+    t.includes('maximum limit')
+  ) {
     return PopupKind.DAILY_LIMIT;
   }
-  if (t.includes('connection problem') || t.includes('invalid mmi')) {
+  if (NO_DOLLARS_PHRASES.some((p) => t.includes(p))) {
+    return PopupKind.NO_DOLLARS;
+  }
+  if (ERROR_PHRASES.some((p) => t.includes(p))) {
     return PopupKind.NETWORK;
   }
-  if (t.length < 80 && RUNNING_RE.test(t)) return PopupKind.RUNNING;
+  if (
+    t.includes('ka sarrifanaysaa') ||
+    t.includes('geli pin') ||
+    t.includes('gali pin') ||
+    t.includes('pin-kaaga') ||
+    t.includes('enter pin') ||
+    t.includes('enter your pin')
+  ) {
+    return PopupKind.PIN_PROMPT;
+  }
+  if (t.length < 100 && RUNNING_RE.test(t)) return PopupKind.RUNNING;
   return PopupKind.UNKNOWN;
 }
 
@@ -111,37 +201,37 @@ export const POPUP_METADATA: Record<
 > = {
   [PopupKind.PIN_PROMPT]: {
     label: 'A · PIN Prompt',
-    action: 'Type PIN (once per dial) → Press Send',
+    action: 'Type PIN immediately → Press Send',
     tone: 'primary',
   },
   [PopupKind.SUCCESS]: {
     label: 'B · Success Receipt',
-    action: 'Count once per Tix → Press OK → Keep same exchanger',
+    action: 'Count once per Tix → Press OK → Repeat same exchanger',
     tone: 'success',
   },
   [PopupKind.NO_DOLLARS]: {
-    label: 'C · No Dollars',
-    action: 'Press OK → Switch to next exchanger',
+    label: 'C · Insufficient Balance / No Dollars',
+    action: 'Press OK → Move to next exchanger',
     tone: 'warn',
   },
   [PopupKind.DAILY_LIMIT]: {
     label: 'D · Daily Limit Reached',
-    action: 'Press OK → Stop loop & trigger limit alert',
+    action: 'Press OK → Switch SIM or stop & trigger limit alert',
     tone: 'danger',
   },
   [PopupKind.NETWORK]: {
-    label: 'E · Network / MMI Error',
-    action: 'Press OK → Retry same exchanger',
+    label: 'E · Network / Error Pop-up',
+    action: 'Press OK → Wait for close → Retry cleanly',
     tone: 'warn',
   },
   [PopupKind.RUNNING]: {
     label: 'F · USSD Code Running',
-    action: 'Wait (60s max timeout)',
+    action: 'Wait for response before dialing again',
     tone: 'neutral',
   },
   [PopupKind.UNKNOWN]: {
-    label: 'G · Unknown Response',
-    action: 'Log response → Close pop-up → Next exchanger',
+    label: 'G · Other Response',
+    action: 'Press OK if pop-up → Wait for close → Retry',
     tone: 'neutral',
   },
 };

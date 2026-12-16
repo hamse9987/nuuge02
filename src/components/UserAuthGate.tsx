@@ -86,6 +86,7 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
   const [showSupport, setShowSupport] = useState(false);
   const [copiedRequest, setCopiedRequest] = useState(false);
   const [profileSavedToast, setProfileSavedToast] = useState(false);
+  const [regSyncedToServer, setRegSyncedToServer] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(activationNotice ?? null);
   const [support, setSupport] = useState<SupportContact>({ whatsapp: '', email: '', apkUrl: '' });
@@ -183,9 +184,13 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
       }
 
       if (mode === 'register') {
+        const regResult = result as { syncedToServer?: boolean };
+        setRegSyncedToServer(regResult.syncedToServer !== false);
         setProfileSavedToast(true);
         setShowSupport(true);
         window.setTimeout(() => setProfileSavedToast(false), 4000);
+      } else {
+        setRegSyncedToServer(null);
       }
 
       setPassword('');
@@ -321,7 +326,7 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
               </h1>
               <p className="text-sm text-[var(--text-muted)] leading-relaxed">
                 {mode === 'login'
-                  ? 'Use the email and password you signed up with.'
+                  ? 'Use the email and password from your account or Admin (1 mobile by default unless Admin allows more).'
                   : 'Buuxi xogtaada si ay toos ugu dhacdo Admin-ka, ka dibna laguu furo Active Key.'}
               </p>
             </div>
@@ -489,7 +494,9 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
                 Activate your license
               </h1>
               <p className="text-sm text-[var(--text-muted)] leading-relaxed">
-                Xogtaada waa la diray Admin-ka. Geli Active Key-ga uu Admin-ku kuu soo diro, ama sug inta uu toos kuugu furayo.
+                {regSyncedToServer === false
+                  ? 'Diiwaangelintaadu waxay ku kaydsantay taleefankaaga keliya (Offline). Taabo "Send via WhatsApp" hoose si Admin-ku kuu helo una furo Active Key.'
+                  : 'Xogtaada waa la diray Admin-ka. Geli Active Key-ga uu Admin-ku kuu soo diro, ama sug inta uu toos kuugu furayo.'}
               </p>
             </div>
 

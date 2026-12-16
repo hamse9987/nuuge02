@@ -54,6 +54,8 @@ export interface UserProfile {
   status: string;
   boundDeviceId: string | null;
   boundDeviceName: string | null;
+  maxDevices?: number;
+  allowedDevices?: BoundDevice[];
   activeKeyCode: string | null;
 }
 
@@ -187,8 +189,31 @@ export function setCustomApiBase(url: string): string {
   return clean;
 }
 
+export function getSuggestedSharedOrigin(): string {
+  if (typeof window === 'undefined') return '';
+  const origin = window.location.origin;
+  if (/^https?:\/\/ais-dev-/i.test(origin)) {
+    return origin.replace(/^(https?:\/\/)ais-dev-/i, '$1ais-pre-');
+  }
+  return '';
+}
+
+function readQueryApiBaseOnce(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const param = params.get('server') || params.get('api');
+    if (param) {
+      return setCustomApiBase(param);
+    }
+  } catch {
+    // Ignore URL parsing errors
+  }
+  return '';
+}
+
 export function getApiBase(): string {
-  return ENV_API_BASE || getCustomApiBase();
+  return ENV_API_BASE || getCustomApiBase() || readQueryApiBaseOnce();
 }
 
 export function loadOfflineSession(): OfflineSession | null {
@@ -361,10 +386,14 @@ function normalizePhoneDigits(phone: string | undefined): string {
   return (phone ?? '').replace(/\D/g, '');
 }
 
-function getLocalUserMaxDevices(u: { maxDevices?: number }): number {
-  const n = Number(u.maxDevices ?? 1);
+function clampLocalMaxDevices(raw: unknown): number {
+  const n = Number(raw);
   if (!Number.isFinite(n) || n < 1) return 1;
-  return Math.min(10, Math.floor(n));
+  return Math.min(20, Math.floor(n));
+}
+
+function getLocalUserMaxDevices(u?: { maxDevices?: number }): number {
+  return clampLocalMaxDevices(u?.maxDevices ?? 1);
 }
 
 function getLocalUserAllowedDevices(u: {
@@ -606,6 +635,7 @@ export async function apiUserRegister(input: {
   activated?: boolean;
   activation?: UserActivation | null;
   activationReason?: string | null;
+  syncedToServer?: boolean;
 }> {
   const email = input.email.trim().toLowerCase().slice(0, 120);
   const fullName = input.fullName.trim().slice(0, 80);
@@ -668,6 +698,7 @@ export async function apiUserRegister(input: {
       activated: Boolean(data.activated),
       activation: data.activation ?? null,
       activationReason: data.activationReason ?? null,
+      syncedToServer: true,
     };
   } catch (err) {
     if (!(err instanceof ServerUnreachableError)) {
@@ -737,6 +768,7 @@ export async function apiUserRegister(input: {
     activated: false,
     activation: null,
     activationReason: null,
+    syncedToServer: false,
   };
 }
 
@@ -795,7 +827,7 @@ export async function apiUserLogin(input: {
   // Fallback for locally saved profile when server is unreachable
   const localUsers = readLocalUsers();
   const found = localUsers.find((u) => u.email === email);
-  if (!found || !(await verifyLocalPassword(input.password, found.passwordHash))) {
+  if (!found || !found.passwordHash || !(await verifyLocalPassword(input.password, found.passwordHash))) {
     return { ok: false, error: 'Incorrect email or password.' };
   }
   if (found.status === 'revoked') {
@@ -804,29 +836,102 @@ export async function apiUserLogin(input: {
   if (found.status === 'suspended') {
     return { ok: false, error: 'This account is suspended. Contact your administrator.' };
   }
-  const allowedDevices = [...getLocalUserAllowedDevices(found)];
+
+  // Enforce per-user mobile device limit (defaults to 1 mobile unless Admin allows more)
+  const now = Date.now();
   const maxAllowed = getLocalUserMaxDevices(found);
+  const allowedDevices = [...getLocalUserAllowedDevices(found)];
   const existingDevice = allowedDevices.find((d) => d.deviceId === input.deviceId);
-  if (!existingDevice) {
-    if (allowedDevices.length >= maxAllowed) {
+  if (existingDevice) {
+    existingDevice.lastSeenAt = now;
+    existingDevice.deviceName = deviceName;
+    found.allowedDevices = allowedDevices;
+    if (!found.boundDeviceId) {
+      found.boundDeviceId = input.deviceId;
+      found.boundDeviceName = deviceName;
+    }
+    found.maxDevices = maxAllowed;
+  } else if (allowedDevices.length < maxAllowed) {
+    const otherAccountOnDevice = localUsers.find(
+      (u) => u.id !== found.id && getLocalUserAllowedDevices(u).some((d) => d.deviceId === input.deviceId),
+    );
+    if (otherAccountOnDevice) {
       return {
         ok: false,
-        error: `This account is locked to ${maxAllowed === 1 ? '1 phone only' : `${maxAllowed} phones`}. Only Admin can allow another phone.`,
+        error: 'This phone is already bound to another email. Only one email per phone is allowed.',
       };
     }
     allowedDevices.push({
       deviceId: input.deviceId,
       deviceName,
-      activatedAt: Date.now(),
-      lastSeenAt: Date.now(),
+      activatedAt: now,
+      lastSeenAt: now,
     });
     found.allowedDevices = allowedDevices;
     if (!found.boundDeviceId) {
       found.boundDeviceId = input.deviceId;
       found.boundDeviceName = deviceName;
     }
-    writeLocalUsers(localUsers);
+    found.maxDevices = maxAllowed;
+  } else {
+    const names = allowedDevices.map((d) => d.deviceName).join(', ') || found.boundDeviceName || 'registered mobile';
+    return {
+      ok: false,
+      error:
+        maxAllowed === 1
+          ? `This email cannot be shared — it is locked to 1 mobile phone only (${names}).`
+          : `This email has reached its limit of ${maxAllowed} mobile phones (${names}). Only Admin can allow more phones.`,
+    };
   }
+
+  const localKeys = readLocalKeys();
+  let activation: UserActivation | null = null;
+  let activationReason: string | null = null;
+  if (found.activeKeyCode) {
+    const linkedKey = localKeys.find((k) => k.keyCode === found.activeKeyCode);
+    if (linkedKey) {
+      const keyMaxAllowed = Math.max(maxAllowed, clampLocalMaxDevices(linkedKey.maxDevices));
+      linkedKey.maxDevices = keyMaxAllowed;
+      const sameKeyDevice = linkedKey.boundDevices.find((d) => d.deviceId === input.deviceId);
+      if (sameKeyDevice) {
+        sameKeyDevice.lastSeenAt = now;
+        sameKeyDevice.deviceName = deviceName;
+      } else if (linkedKey.boundDevices.length < keyMaxAllowed) {
+        linkedKey.boundDevices.push({
+          deviceId: input.deviceId,
+          deviceName,
+          activatedAt: now,
+          lastSeenAt: now,
+        });
+      } else {
+        const names = linkedKey.boundDevices.map((d) => d.deviceName).join(', ');
+        return {
+          ok: false,
+          error:
+            keyMaxAllowed === 1
+              ? `This email and key are already locked to another mobile phone (${names}).`
+              : `This Active Key has reached its limit of ${keyMaxAllowed} mobile phones (${names}). Only Admin can allow more phones.`,
+        };
+      }
+      if (linkedKey.status === 'active' && (linkedKey.expiresAt === null || linkedKey.expiresAt > now)) {
+        activation = {
+          keyCode: linkedKey.keyCode,
+          recipientName: linkedKey.recipientName,
+          status: linkedKey.status,
+          expiresAt: linkedKey.expiresAt,
+        };
+      } else {
+        activationReason =
+          linkedKey.status !== 'active'
+            ? `Key is ${linkedKey.status}.`
+            : 'This Active Key has expired.';
+      }
+    }
+  }
+  found.lastLoginAt = now;
+  writeLocalUsers(localUsers);
+  writeLocalKeys(localKeys);
+
   return {
     ok: true,
     token: `local-user:${found.id}:${input.deviceId}`,
@@ -838,11 +943,13 @@ export async function apiUserLogin(input: {
       status: found.status ?? 'active',
       boundDeviceId: found.boundDeviceId,
       boundDeviceName: found.boundDeviceName,
+      maxDevices: getLocalUserMaxDevices(found),
+      allowedDevices: getLocalUserAllowedDevices(found),
       activeKeyCode: found.activeKeyCode ?? null,
     },
-    activated: false,
-    activation: null,
-    activationReason: null,
+    activated: Boolean(activation),
+    activation,
+    activationReason,
   };
 }
 
@@ -979,16 +1086,30 @@ export async function apiUserActivateKey(input: {
     };
   }
 
+  const targetEmail =
+    record.assignedEmail?.trim().toLowerCase() ||
+    emailLower ||
+    `key-${input.deviceId.slice(0, 8).toLowerCase()}@device.nuuge`;
+
+  let userEntry = users.find((u) => u.email === targetEmail);
+  const effectiveMaxDevices = userEntry
+    ? Math.max(getLocalUserMaxDevices(userEntry), clampLocalMaxDevices(record.maxDevices))
+    : clampLocalMaxDevices(record.maxDevices);
+
   const now = Date.now();
+  record.maxDevices = effectiveMaxDevices;
   const existingDevice = record.boundDevices.find((d) => d.deviceId === input.deviceId);
   if (existingDevice) {
     existingDevice.lastSeenAt = now;
     existingDevice.deviceName = deviceName;
   } else {
-    if (record.boundDevices.length >= record.maxDevices) {
+    if (record.boundDevices.length >= effectiveMaxDevices) {
       return {
         ok: false,
-        error: `This Active Key has reached its ${record.maxDevices} device limit.`,
+        error:
+          effectiveMaxDevices === 1
+            ? 'This Active Key is locked to 1 mobile phone only and cannot be shared.'
+            : `This Active Key has reached its limit of ${effectiveMaxDevices} mobile phones. Only Admin can allow more phones.`,
       };
     }
     record.boundDevices.push({
@@ -1000,22 +1121,61 @@ export async function apiUserActivateKey(input: {
   }
 
   record.status = 'active';
-  const targetEmail =
-    record.assignedEmail?.trim().toLowerCase() ||
-    emailLower ||
-    `key-${input.deviceId.slice(0, 8).toLowerCase()}@device.nuuge`;
   if (!record.assignedEmail) record.assignedEmail = targetEmail;
 
-  let userEntry = users.find((u) => u.email === targetEmail);
   if (userEntry) {
     if (userEntry.status === 'revoked' || userEntry.status === 'suspended') {
       return { ok: false, error: `Account is ${userEntry.status}.` };
     }
-    userEntry.boundDeviceId = input.deviceId;
-    userEntry.boundDeviceName = deviceName;
+    const existingAllowed = [...getLocalUserAllowedDevices(userEntry)];
+    const existingUserDevice = existingAllowed.find((d) => d.deviceId === input.deviceId);
+    if (existingUserDevice) {
+      existingUserDevice.lastSeenAt = now;
+      existingUserDevice.deviceName = deviceName;
+    } else if (existingAllowed.length < effectiveMaxDevices) {
+      const otherUserOnPhone = users.find(
+        (u) => u.id !== userEntry!.id && getLocalUserAllowedDevices(u).some((d) => d.deviceId === input.deviceId),
+      );
+      if (otherUserOnPhone) {
+        return {
+          ok: false,
+          error: 'This phone is already bound to another email. Only one email per phone is allowed.',
+        };
+      }
+      existingAllowed.push({
+        deviceId: input.deviceId,
+        deviceName,
+        activatedAt: now,
+        lastSeenAt: now,
+      });
+    } else {
+      const names = existingAllowed.map((d) => d.deviceName).join(', ') || userEntry.boundDeviceName || 'registered mobile';
+      return {
+        ok: false,
+        error:
+          effectiveMaxDevices === 1
+            ? `This email cannot be shared — it is locked to 1 mobile phone only (${names}).`
+            : `This email has reached its limit of ${effectiveMaxDevices} mobile phones (${names}). Only Admin can allow more phones.`,
+      };
+    }
+    if (!userEntry.boundDeviceId) {
+      userEntry.boundDeviceId = input.deviceId;
+      userEntry.boundDeviceName = deviceName;
+    }
+    userEntry.maxDevices = effectiveMaxDevices;
+    userEntry.allowedDevices = existingAllowed;
     userEntry.activeKeyCode = record.keyCode;
     userEntry.lastLoginAt = now;
   } else {
+    const otherUserOnPhone = users.find((u) =>
+      getLocalUserAllowedDevices(u).some((d) => d.deviceId === input.deviceId),
+    );
+    if (otherUserOnPhone) {
+      return {
+        ok: false,
+        error: 'This phone is already bound to another email. Only one email per phone is allowed.',
+      };
+    }
     userEntry = {
       id: makeUuid(),
       email: targetEmail,
@@ -1025,6 +1185,15 @@ export async function apiUserActivateKey(input: {
       status: 'active',
       boundDeviceId: input.deviceId,
       boundDeviceName: deviceName,
+      maxDevices: effectiveMaxDevices,
+      allowedDevices: [
+        {
+          deviceId: input.deviceId,
+          deviceName,
+          activatedAt: now,
+          lastSeenAt: now,
+        },
+      ],
       activeKeyCode: record.keyCode,
       createdAt: now,
       lastLoginAt: now,
@@ -1046,6 +1215,8 @@ export async function apiUserActivateKey(input: {
       status: userEntry.status ?? 'active',
       boundDeviceId: userEntry.boundDeviceId,
       boundDeviceName: userEntry.boundDeviceName,
+      maxDevices: getLocalUserMaxDevices(userEntry),
+      allowedDevices: getLocalUserAllowedDevices(userEntry),
       activeKeyCode: userEntry.activeKeyCode ?? null,
     },
     activation: {
@@ -1127,8 +1298,30 @@ export async function apiUserVerifyMe(input: {
           error: `Account is ${localUser.status}.`,
         };
       }
+      const allowedDevices = getLocalUserAllowedDevices(localUser);
+      if (
+        allowedDevices.length > 0 &&
+        !allowedDevices.some((d) => d.deviceId === input.deviceId)
+      ) {
+        return {
+          ok: false,
+          signOut: true,
+          error: 'This email is locked to another mobile phone or reset by admin.',
+        };
+      }
       if (localUser.activeKeyCode) {
         const keyRec = localKeys.find((k) => k.keyCode === localUser.activeKeyCode);
+        if (
+          keyRec &&
+          keyRec.boundDevices.length > 0 &&
+          !keyRec.boundDevices.some((d) => d.deviceId === input.deviceId)
+        ) {
+          return {
+            ok: false,
+            signOut: true,
+            error: 'This Active Key is locked to other mobile phone(s).',
+          };
+        }
         if (
           keyRec &&
           keyRec.status === 'active' &&
@@ -1144,6 +1337,8 @@ export async function apiUserVerifyMe(input: {
               status: localUser.status ?? 'active',
               boundDeviceId: localUser.boundDeviceId,
               boundDeviceName: localUser.boundDeviceName,
+              maxDevices: getLocalUserMaxDevices(localUser),
+              allowedDevices,
               activeKeyCode: localUser.activeKeyCode,
             },
             activation: {
@@ -1160,9 +1355,15 @@ export async function apiUserVerifyMe(input: {
 
   // Offline continuation ONLY for phones already verified & bound to an active key
   if (input.cachedUser && input.cachedActivation) {
+    const cachedAllowed = getLocalUserAllowedDevices({
+      allowedDevices: input.cachedUser.allowedDevices,
+      boundDeviceId: input.cachedUser.boundDeviceId,
+      boundDeviceName: input.cachedUser.boundDeviceName,
+      createdAt: 0,
+    });
     if (
-      input.cachedUser.boundDeviceId &&
-      input.cachedUser.boundDeviceId !== input.deviceId
+      cachedAllowed.length > 0 &&
+      !cachedAllowed.some((d) => d.deviceId === input.deviceId)
     ) {
       return {
         ok: false,
@@ -1422,6 +1623,8 @@ export async function apiAdminCreateKey(
     notes: string;
   },
 ): Promise<{ ok: boolean; error?: string; key?: ActivationKeyRecord }> {
+  const cleanMax = clampLocalMaxDevices(input.maxDevices ?? 1);
+  const payload = { ...input, maxDevices: cleanMax };
   if (!adminToken.startsWith('local-admin:')) {
     try {
       const { res, data } = await fetchJsonOrThrowUnreachable<{
@@ -1433,7 +1636,7 @@ export async function apiAdminCreateKey(
           'Content-Type': 'application/json',
           Authorization: `Bearer ${adminToken}`,
         },
-        body: JSON.stringify(input),
+        body: JSON.stringify(payload),
       });
       if (!res.ok) {
         return { ok: false, error: data.error || 'Failed to generate key.' };
@@ -1460,7 +1663,7 @@ export async function apiAdminCreateKey(
     recipientName,
     recipientContact: input.recipientContact.trim().slice(0, 80),
     status: 'unused',
-    maxDevices: Math.max(1, Math.min(10, Math.floor(input.maxDevices || 1))),
+    maxDevices: cleanMax,
     boundDevices: [],
     assignedEmail: null,
     createdAt: Date.now(),
@@ -1648,12 +1851,171 @@ export async function apiAdminUnbindUserDevice(
   return { ok: true, user: localUsersToAdminRecords([target], keys)[0] };
 }
 
+export async function apiAdminCreateUser(
+  adminToken: string,
+  input: {
+    email: string;
+    fullName: string;
+    phone: string;
+    password: string;
+    validDays: number | 'lifetime' | 'none';
+    activateNow: boolean;
+    maxDevices?: number;
+  },
+): Promise<{ ok: boolean; error?: string; user?: AdminUserRecord; key?: ActivationKeyRecord | null }> {
+  const email = input.email.trim().toLowerCase().slice(0, 120);
+  const fullName = input.fullName.trim().slice(0, 80);
+  const phone = input.phone.trim().slice(0, 32);
+  const maxDevices = clampLocalMaxDevices(input.maxDevices ?? 1);
+
+  if (!isValidEmail(email)) {
+    return { ok: false, error: 'Enter a valid email address.' };
+  }
+  if (input.password.length < 6 || input.password.length > 128) {
+    return { ok: false, error: 'Password must be 6 to 128 characters.' };
+  }
+
+  if (!adminToken.startsWith('local-admin:')) {
+    try {
+      const { res, data } = await fetchJsonOrThrowUnreachable<{
+        error?: string;
+        user?: AdminUserRecord;
+        key?: ActivationKeyRecord | null;
+      }>('/api/admin/users', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          email,
+          fullName,
+          phone,
+          password: input.password,
+          validDays: input.validDays,
+          activateNow: input.activateNow,
+          maxDevices,
+        }),
+      });
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Could not create user.' };
+      }
+      return { ok: true, user: data.user, key: data.key ?? null };
+    } catch (err) {
+      if (!(err instanceof ServerUnreachableError)) {
+        return { ok: false, error: 'Could not create user.' };
+      }
+    }
+  }
+
+  const users = readLocalUsers();
+  if (users.some((u) => u.email === email)) {
+    return { ok: false, error: 'An account with this email already exists.' };
+  }
+  const cleanPhoneDigits = normalizePhoneDigits(phone);
+  if (
+    cleanPhoneDigits.length >= 6 &&
+    users.some((u) => normalizePhoneDigits(u.phone) === cleanPhoneDigits)
+  ) {
+    return { ok: false, error: 'This phone number is already registered to another account.' };
+  }
+
+  const now = Date.now();
+  const keys = readLocalKeys();
+  let keyRecord: ActivationKeyRecord | null = null;
+  if (input.validDays !== 'none') {
+    const parsedDays =
+      input.validDays === 'lifetime'
+        ? null
+        : Math.max(1, Math.min(3650, Math.floor(Number(input.validDays) || 30)));
+    const expiresAt = parsedDays ? now + parsedDays * 24 * 60 * 60 * 1000 : null;
+    keyRecord = {
+      id: makeUuid(),
+      keyCode: generateLocalKeyCode(parsedDays, keys),
+      recipientName: fullName || email,
+      recipientContact: phone || email,
+      status: input.activateNow ? 'active' : 'unused',
+      maxDevices,
+      boundDevices: [],
+      assignedEmail: email,
+      createdAt: now,
+      expiresAt,
+      notes: input.activateNow ? 'Created & activated by admin' : 'Created by admin with password',
+    };
+    keys.unshift(keyRecord);
+    writeLocalKeys(keys);
+  }
+
+  const entry: LocalUserProfileEntry = {
+    id: makeUuid(),
+    email,
+    fullName,
+    phone,
+    passwordHash: await hashLocalPassword(input.password),
+    status: 'active',
+    boundDeviceId: null,
+    boundDeviceName: null,
+    maxDevices,
+    allowedDevices: [],
+    activeKeyCode: input.activateNow && keyRecord ? keyRecord.keyCode : null,
+    createdAt: now,
+    lastLoginAt: 0,
+  };
+  users.unshift(entry);
+  writeLocalUsers(users);
+  return {
+    ok: true,
+    user: localUsersToAdminRecords([entry], keys)[0],
+    key: keyRecord,
+  };
+}
+
+export async function apiAdminSetUserPassword(
+  adminToken: string,
+  id: string,
+  password: string,
+): Promise<{ ok: boolean; error?: string; user?: AdminUserRecord }> {
+  if (password.length < 6 || password.length > 128) {
+    return { ok: false, error: 'Password must be 6 to 128 characters.' };
+  }
+  if (!adminToken.startsWith('local-admin:')) {
+    try {
+      const { res, data } = await fetchJsonOrThrowUnreachable<{
+        error?: string;
+        user?: AdminUserRecord;
+      }>(`/api/admin/users/${encodeURIComponent(id)}/password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({ password }),
+      });
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Could not update password.' };
+      }
+      return { ok: true, user: data.user };
+    } catch (err) {
+      if (!(err instanceof ServerUnreachableError)) {
+        return { ok: false, error: 'Could not update password.' };
+      }
+    }
+  }
+
+  const users = readLocalUsers();
+  const target = users.find((u) => u.id === id);
+  if (!target) return { ok: false, error: 'User account not found.' };
+  target.passwordHash = await hashLocalPassword(password);
+  writeLocalUsers(users);
+  return { ok: true, user: localUsersToAdminRecords([target], readLocalKeys())[0] };
+}
+
 export async function apiAdminSetUserMaxDevices(
   adminToken: string,
   id: string,
   maxDevices: number,
 ): Promise<{ ok: boolean; user?: AdminUserRecord }> {
-  const cleanMax = Math.max(1, Math.min(10, Math.floor(maxDevices)));
+  const cleanMax = clampLocalMaxDevices(maxDevices);
   if (!adminToken.startsWith('local-admin:')) {
     try {
       const { res, data } = await fetchJsonOrThrowUnreachable<{ user?: AdminUserRecord }>(
@@ -1781,6 +2143,10 @@ export async function apiAdminActivateUserNow(
     }
   }
 
+  const users = readLocalUsers();
+  const target = users.find((u) => u.id === user.id || u.email === user.email);
+  const userMaxDevices = getLocalUserMaxDevices(target ?? user);
+
   const parsedDays = validDays === 'lifetime' ? null : Math.max(1, Math.min(3650, Math.floor(validDays)));
   const expiresAt = parsedDays ? Date.now() + parsedDays * 24 * 60 * 60 * 1000 : null;
   const keys = readLocalKeys();
@@ -1792,7 +2158,7 @@ export async function apiAdminActivateUserNow(
       recipientName: user.fullName?.trim() || user.email,
       recipientContact: user.phone?.trim() || user.email,
       status: 'active',
-      maxDevices: 1,
+      maxDevices: userMaxDevices,
       boundDevices: [],
       assignedEmail: user.email,
       createdAt: Date.now(),
@@ -1803,21 +2169,23 @@ export async function apiAdminActivateUserNow(
   } else {
     record.status = 'active';
     record.expiresAt = expiresAt;
+    record.maxDevices = userMaxDevices;
+    if (record.boundDevices.length > userMaxDevices) {
+      record.boundDevices = record.boundDevices.slice(0, userMaxDevices);
+    }
   }
 
-  if (user.boundDeviceId && !record.boundDevices.some((d) => d.deviceId === user.boundDeviceId)) {
-    record.boundDevices.push({
-      deviceId: user.boundDeviceId,
-      deviceName: user.boundDeviceName || 'Mobile Phone',
-      activatedAt: Date.now(),
-      lastSeenAt: Date.now(),
-    });
+  const allowedList = target ? getLocalUserAllowedDevices(target) : getLocalUserAllowedDevices(user);
+  for (const dev of allowedList) {
+    if (record.boundDevices.length >= userMaxDevices) break;
+    if (!record.boundDevices.some((d) => d.deviceId === dev.deviceId)) {
+      record.boundDevices.push({ ...dev });
+    }
   }
 
-  const users = readLocalUsers();
-  const target = users.find((u) => u.id === user.id || u.email === user.email);
   if (target) {
     target.status = 'active';
+    target.maxDevices = userMaxDevices;
     target.activeKeyCode = record.keyCode;
     writeLocalUsers(users);
   }
@@ -1825,7 +2193,7 @@ export async function apiAdminActivateUserNow(
 
   const updatedUser = target
     ? localUsersToAdminRecords([target], keys)[0]
-    : { ...user, status: 'active' as UserStatus, activeKeyCode: record.keyCode, issuedKeyCode: record.keyCode };
+    : { ...user, status: 'active' as UserStatus, maxDevices: userMaxDevices, activeKeyCode: record.keyCode, issuedKeyCode: record.keyCode };
   return { ok: true, key: record, user: updatedUser };
 }
 

@@ -48,6 +48,7 @@ import {
 import {
   hasNativeAndroidBridge,
   launchRealAndroidDial,
+  readNativeAndroidDeviceInfo,
   readNativeAndroidSims,
   sendRealAndroidNotification,
   setNativeAndroidSessionPin,
@@ -60,7 +61,9 @@ import {
   prettyNumber,
 } from './core/numbers';
 import {
+  ALL_SIMS_LIMIT_ALERT_SOMALI,
   classifyPopup,
+  isWrongPinError,
   LIMIT_ALERT_SOMALI,
   parseReceipt,
   PopupKind,
@@ -135,7 +138,15 @@ export default function App() {
     }
     return window.location.pathname;
   });
-  const [state, setState] = useState<PersistedState>(() => loadState());
+  const [state, setState] = useState<PersistedState>(() => {
+    const loaded = loadState();
+    const nativeDev = readNativeAndroidDeviceInfo();
+    return {
+      ...loaded,
+      deviceId: nativeDev.deviceId || loaded.deviceId,
+      deviceName: nativeDev.deviceName || loaded.deviceName,
+    };
+  });
   const [prefillActivationKey, setPrefillActivationKey] = useState<string>('');
 
   const [initialSession] = useState(() => loadOfflineSession());
@@ -153,6 +164,7 @@ export default function App() {
   const [editingExchangerIndex, setEditingExchangerIndex] = useState<number | null>(null);
   const [deleteExchangerIdx, setDeleteExchangerIdx] = useState<number | null>(null);
   const [showLimitAlert, setShowLimitAlert] = useState(false);
+  const [limitAlertMessage, setLimitAlertMessage] = useState(LIMIT_ALERT_SOMALI);
   const [noticeBanner, setNoticeBanner] = useState<{ title: string; body: string } | null>(null);
   const [startingBusy, setStartingBusy] = useState(false);
 
@@ -170,8 +182,21 @@ export default function App() {
   userTokenRef.current = userToken;
   const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
   const pendingDialTimerRef = useRef<number | null>(null);
-  const waitingNextDialRef = useRef(false);
-  const onUssdPopupRef = useRef<(rawText: string) => void>(() => {});
+  const closeFallbackTimerRef = useRef<number | null>(null);
+  const dialWatchdogTimerRef = useRef<number | null>(null);
+  const dialInFlightRef = useRef(false);
+  const waitingDialogCloseRef = useRef(false);
+  const activeDialIdRef = useRef(0);
+  const nextDialPlanRef = useRef<{
+    exchangerIdx: number;
+    sim: SimCard;
+    triesSoFar: number;
+    statusNote: string;
+    delayMs: number;
+    dialId: number;
+  } | null>(null);
+  const onUssdPopupRef = useRef<(rawText: string, isTerminal?: boolean) => void>(() => {});
+  const onUssdClosedRef = useRef<() => void>(() => {});
   const onNativeStopRef = useRef<() => void>(() => {});
 
   const navigate = (path: string) => {
@@ -209,11 +234,16 @@ export default function App() {
 
   const syncAndroidDeviceState = () => {
     const nativeSims = readNativeAndroidSims();
+    const nativeDev = readNativeAndroidDeviceInfo();
     setState((prev) => {
       const nextPermissions = syncNativeAndroidPermissions(prev.permissions);
+      const nextDeviceId = nativeDev.deviceId || prev.deviceId;
+      const nextDeviceName = nativeDev.deviceName || prev.deviceName;
       if (!nativeSims || nativeSims.length === 0) {
         return {
           ...prev,
+          deviceId: nextDeviceId,
+          deviceName: nextDeviceName,
           permissions: nextPermissions,
         };
       }
@@ -231,6 +261,8 @@ export default function App() {
         : nextSims[0].subId;
       return {
         ...prev,
+        deviceId: nextDeviceId,
+        deviceName: nextDeviceName,
         permissions: nextPermissions,
         sims: nextSims,
         subId: nextSubId,
@@ -252,8 +284,11 @@ export default function App() {
     document.addEventListener('visibilitychange', onFocusOrVisible);
 
     // Register global hooks for native Android AccessibilityService WebView host
-    window.__nuugeOnUssdPopup = (rawText: string) => {
-      onUssdPopupRef.current(rawText);
+    window.__nuugeOnUssdPopup = (rawText: string, isTerminal?: boolean) => {
+      onUssdPopupRef.current(rawText, isTerminal);
+    };
+    window.__nuugeOnUssdClosed = () => {
+      onUssdClosedRef.current();
     };
     window.__nuugeStopFromNative = () => {
       onNativeStopRef.current();
@@ -288,12 +323,23 @@ export default function App() {
       window.removeEventListener('nuuge-permissions-updated', onNativePermissionsUpdated);
       document.removeEventListener('visibilitychange', onFocusOrVisible);
       delete window.__nuugeOnUssdPopup;
+      delete window.__nuugeOnUssdClosed;
       delete window.__nuugeStopFromNative;
       if (pendingDialTimerRef.current !== null) {
         window.clearTimeout(pendingDialTimerRef.current);
         pendingDialTimerRef.current = null;
       }
-      waitingNextDialRef.current = false;
+      if (closeFallbackTimerRef.current !== null) {
+        window.clearTimeout(closeFallbackTimerRef.current);
+        closeFallbackTimerRef.current = null;
+      }
+      if (dialWatchdogTimerRef.current !== null) {
+        window.clearTimeout(dialWatchdogTimerRef.current);
+        dialWatchdogTimerRef.current = null;
+      }
+      dialInFlightRef.current = false;
+      waitingDialogCloseRef.current = false;
+      nextDialPlanRef.current = null;
       if (wakeLockRef.current) {
         void wakeLockRef.current.release().catch(() => undefined);
         wakeLockRef.current = null;
@@ -461,10 +507,28 @@ export default function App() {
       window.clearTimeout(pendingDialTimerRef.current);
       pendingDialTimerRef.current = null;
     }
-    waitingNextDialRef.current = false;
+    if (closeFallbackTimerRef.current !== null) {
+      window.clearTimeout(closeFallbackTimerRef.current);
+      closeFallbackTimerRef.current = null;
+    }
+    if (dialWatchdogTimerRef.current !== null) {
+      window.clearTimeout(dialWatchdogTimerRef.current);
+      dialWatchdogTimerRef.current = null;
+    }
+    waitingDialogCloseRef.current = false;
+    dialInFlightRef.current = false;
+    nextDialPlanRef.current = null;
+  };
+
+  const getLimitStopMessage = () => {
+    const cur = stateRef.current;
+    return cur.autoSwitchSim && cur.sims.length > 1
+      ? ALL_SIMS_LIMIT_ALERT_SOMALI
+      : LIMIT_ALERT_SOMALI;
   };
 
   const stopLoop = (reason: string, isError = false, triggerLimitDialog = false) => {
+    activeDialIdRef.current += 1;
     clearPendingDial();
     setNativeAndroidSessionPin('');
     releaseWakeLock();
@@ -479,6 +543,7 @@ export default function App() {
     }));
     appendLog('loop', isError ? 'error' : 'info', `Stopped: ${reason}`);
     if (triggerLimitDialog) {
+      setLimitAlertMessage(reason);
       void sendRealAndroidNotification('Nuuge · Daily SIM Limit', reason);
       setShowLimitAlert(true);
     }
@@ -567,13 +632,89 @@ export default function App() {
     return nextSim;
   };
 
+  const armDialWatchdog = (dialId: number) => {
+    if (dialWatchdogTimerRef.current !== null) {
+      window.clearTimeout(dialWatchdogTimerRef.current);
+      dialWatchdogTimerRef.current = null;
+    }
+    if (!hasNativeAndroidBridge()) return;
+    dialWatchdogTimerRef.current = window.setTimeout(() => {
+      dialWatchdogTimerRef.current = null;
+      const curLoop = loopRef.current;
+      const curState = stateRef.current;
+      if (
+        !curLoop.running ||
+        curLoop.stopping ||
+        activeDialIdRef.current !== dialId ||
+        waitingDialogCloseRef.current
+      ) {
+        return;
+      }
+      const activeSim =
+        curState.sims.find((s) => s.subId === curState.subId) ?? curState.sims[0];
+      if (!activeSim) {
+        stopLoop('No SIM selected.', true);
+        return;
+      }
+      const num = curLoop.activeNumber ?? curState.numbers[curLoop.exchangerIndex] ?? '';
+      dialInFlightRef.current = false;
+      appendLog(
+        'ussd',
+        'warn',
+        `No USSD answer within 35s on ${prettyNumber(num)}. Re-dialing safely.`,
+      );
+      dialExchangerAt(
+        curLoop.exchangerIndex,
+        activeSim,
+        curLoop.tries,
+        `Timed out waiting for ${prettyNumber(num)}. Re-dialing ${exchangeCode(num, curState.amount)}...`,
+      );
+    }, 35000);
+  };
+
   const dialExchangerAt = (
     exchangerIdx: number,
     sim: SimCard,
     triesSoFar: number,
     statusNote?: string,
   ) => {
-    clearPendingDial();
+    // Hard lock: never fire a new dial while a USSD session is still active
+    if (dialInFlightRef.current) {
+      return;
+    }
+    if (hasNativeAndroidBridge() && window.NuugeAndroid?.isUssdBusy?.()) {
+      if (pendingDialTimerRef.current === null) {
+        const expectedDialId = activeDialIdRef.current;
+        pendingDialTimerRef.current = window.setTimeout(() => {
+          pendingDialTimerRef.current = null;
+          if (
+            !loopRef.current.running ||
+            loopRef.current.stopping ||
+            activeDialIdRef.current !== expectedDialId
+          ) {
+            return;
+          }
+          dialExchangerAt(exchangerIdx, sim, triesSoFar, statusNote);
+        }, 200);
+      }
+      return;
+    }
+
+    if (pendingDialTimerRef.current !== null) {
+      window.clearTimeout(pendingDialTimerRef.current);
+      pendingDialTimerRef.current = null;
+    }
+    if (closeFallbackTimerRef.current !== null) {
+      window.clearTimeout(closeFallbackTimerRef.current);
+      closeFallbackTimerRef.current = null;
+    }
+    if (dialWatchdogTimerRef.current !== null) {
+      window.clearTimeout(dialWatchdogTimerRef.current);
+      dialWatchdogTimerRef.current = null;
+    }
+    waitingDialogCloseRef.current = false;
+    nextDialPlanRef.current = null;
+
     const curState = stateRef.current;
     if (!userTokenRef.current) {
       stopLoop('Signed out.', true);
@@ -589,11 +730,15 @@ export default function App() {
     if (getCountToday(curState, activeSim.subId) >= DAILY_LIMIT) {
       const switched = tryAutoSwitchSim(activeSim.subId, false);
       if (!switched) {
-        stopLoop(LIMIT_ALERT_SOMALI, true, true);
+        stopLoop(getLimitStopMessage(), true, true);
         return;
       }
       activeSim = switched;
     }
+
+    activeDialIdRef.current += 1;
+    const dialId = activeDialIdRef.current;
+    dialInFlightRef.current = true;
 
     const safeIndex = ((exchangerIdx % numbers.length) + numbers.length) % numbers.length;
     const num = numbers[safeIndex];
@@ -624,6 +769,7 @@ export default function App() {
     };
     loopRef.current = nextLoop;
     setLoop(nextLoop);
+    armDialWatchdog(dialId);
     appendLog(
       'ussd',
       'info',
@@ -631,37 +777,104 @@ export default function App() {
     );
   };
 
+  const proceedToScheduledDial = () => {
+    const plan = nextDialPlanRef.current;
+    if (!plan) return;
+    if (
+      !loopRef.current.running ||
+      loopRef.current.stopping ||
+      plan.dialId !== activeDialIdRef.current
+    ) {
+      nextDialPlanRef.current = null;
+      waitingDialogCloseRef.current = false;
+      return;
+    }
+    if (closeFallbackTimerRef.current !== null) {
+      window.clearTimeout(closeFallbackTimerRef.current);
+      closeFallbackTimerRef.current = null;
+    }
+    if (pendingDialTimerRef.current !== null) {
+      window.clearTimeout(pendingDialTimerRef.current);
+      pendingDialTimerRef.current = null;
+    }
+    nextDialPlanRef.current = null;
+    waitingDialogCloseRef.current = false;
+
+    const expectedDialId = plan.dialId;
+    pendingDialTimerRef.current = window.setTimeout(() => {
+      pendingDialTimerRef.current = null;
+      if (
+        !loopRef.current.running ||
+        loopRef.current.stopping ||
+        activeDialIdRef.current !== expectedDialId
+      ) {
+        return;
+      }
+      dialInFlightRef.current = false;
+      dialExchangerAt(plan.exchangerIdx, plan.sim, plan.triesSoFar, plan.statusNote);
+    }, plan.delayMs);
+  };
+
   const scheduleNextDial = (
     exchangerIdx: number,
     sim: SimCard,
     triesSoFar: number,
     statusNote: string,
-    delayMs = 1300,
+    delayMs = 160,
   ) => {
-    clearPendingDial();
+    if (pendingDialTimerRef.current !== null) {
+      window.clearTimeout(pendingDialTimerRef.current);
+      pendingDialTimerRef.current = null;
+    }
+    if (closeFallbackTimerRef.current !== null) {
+      window.clearTimeout(closeFallbackTimerRef.current);
+      closeFallbackTimerRef.current = null;
+    }
+    if (dialWatchdogTimerRef.current !== null) {
+      window.clearTimeout(dialWatchdogTimerRef.current);
+      dialWatchdogTimerRef.current = null;
+    }
+    dialInFlightRef.current = false;
+
     if (!hasNativeAndroidBridge()) {
+      waitingDialogCloseRef.current = false;
+      nextDialPlanRef.current = null;
       dialExchangerAt(exchangerIdx, sim, triesSoFar, statusNote);
       return;
     }
-    waitingNextDialRef.current = true;
+
+    const expectedDialId = activeDialIdRef.current;
+    waitingDialogCloseRef.current = true;
+    nextDialPlanRef.current = {
+      exchangerIdx,
+      sim,
+      triesSoFar,
+      statusNote,
+      delayMs,
+      dialId: expectedDialId,
+    };
     setLoop((prev) => ({
       ...prev,
       phase: 'ANSWER',
       popupText: statusNote,
     }));
-    pendingDialTimerRef.current = window.setTimeout(() => {
-      pendingDialTimerRef.current = null;
-      waitingNextDialRef.current = false;
-      if (!loopRef.current.running || loopRef.current.stopping) return;
-      dialExchangerAt(exchangerIdx, sim, triesSoFar, statusNote);
-    }, delayMs);
+    // Fallback if OEM Accessibility doesn't emit close timing within 1s
+    closeFallbackTimerRef.current = window.setTimeout(() => {
+      closeFallbackTimerRef.current = null;
+      if (activeDialIdRef.current !== expectedDialId) return;
+      proceedToScheduledDial();
+    }, 1000);
   };
 
-  const processRealUssdResponse = (rawText: string, explicitKind?: PopupKind) => {
+  const processRealUssdResponse = (
+    rawText: string,
+    explicitKind?: PopupKind,
+    isTerminalFromNative?: boolean,
+  ) => {
     const curLoop = loopRef.current;
     const curState = stateRef.current;
     if (!curLoop.running) return;
-    if (waitingNextDialRef.current && explicitKind === undefined) return;
+    if (waitingDialogCloseRef.current && explicitKind === undefined) return;
 
     const activeSim =
       curState.sims.find((s) => s.subId === curState.subId) ?? curState.sims[0];
@@ -688,23 +901,36 @@ export default function App() {
     }
 
     if (kind === PopupKind.PIN_PROMPT) {
+      armDialWatchdog(activeDialIdRef.current);
       setLoop((prev) => ({
         ...prev,
         phase: 'PIN_PROMPT',
         popupText:
           trimmedText ||
-          `PIN prompt detected for ${prettyNumber(num)}. Confirm with your saved PIN on Android screen.`,
+          `PIN prompt detected for ${prettyNumber(num)}. Entering saved PIN immediately...`,
       }));
-      appendLog('ussd', 'info', `PIN prompt on ${prettyNumber(num)} (•••• ready)`);
+      appendLog('ussd', 'info', `PIN prompt on ${prettyNumber(num)} (entering ••••)`);
       return;
     }
 
     if (kind === PopupKind.RUNNING) {
+      armDialWatchdog(activeDialIdRef.current);
       setLoop((prev) => ({
         ...prev,
         phase: 'DIAL',
         popupText: trimmedText || `USSD code running (${curLoop.dialCode})...`,
       }));
+      return;
+    }
+
+    // Never fire a duplicate call on intermediate non-terminal Android screens
+    if (kind === PopupKind.UNKNOWN && isTerminalFromNative === false) {
+      if (trimmedText) {
+        setLoop((prev) => ({
+          ...prev,
+          popupText: trimmedText,
+        }));
+      }
       return;
     }
 
@@ -719,6 +945,13 @@ export default function App() {
 
       if (seenTix.includes(tixId)) {
         appendLog('ussd', 'warn', `Receipt ${tixId} already recorded today — skipped duplicate.`);
+        scheduleNextDial(
+          safeIndex,
+          activeSim,
+          curLoop.tries,
+          `OK pressed on ${tixId}. Repeating ${exchangeCode(num, curState.amount)}...`,
+          160,
+        );
         return;
       }
 
@@ -779,10 +1012,11 @@ export default function App() {
             switched,
             curLoop.tries,
             `SIM ${activeSim.slot} hit ${DAILY_LIMIT}/${DAILY_LIMIT}. Switched to ${switched.label} (same PIN) & dialing ${exchangeCode(num, curState.amount)}...`,
+            180,
           );
           return;
         }
-        stopLoop(LIMIT_ALERT_SOMALI, true, true);
+        stopLoop(getLimitStopMessage(), true, true);
         return;
       }
       if (newBal >= 0 && newBal < curState.amount) {
@@ -797,14 +1031,19 @@ export default function App() {
         safeIndex,
         activeSim,
         curLoop.tries,
-        `Recorded ${tixId} (${nextCount}/${DAILY_LIMIT}). Dialing ${exchangeCode(num, curState.amount)} again...`,
+        `Bought ${tixId} (${nextCount}/${DAILY_LIMIT}). Repeating ${exchangeCode(num, curState.amount)}...`,
+        150,
       );
       return;
     }
 
     if (kind === PopupKind.NO_DOLLARS) {
       setRawUssdResponse('');
-      appendLog('ussd', 'warn', `${prettyNumber(num)} has no dollars (C). Rotating to next exchanger.`);
+      appendLog(
+        'ussd',
+        'warn',
+        `${prettyNumber(num)} has insufficient balance / no dollars. Moving to next exchanger.`,
+      );
       if (curLoop.stopping) {
         stopLoop('Stopped by user', false);
         return;
@@ -814,7 +1053,8 @@ export default function App() {
         nextIdx,
         activeSim,
         curLoop.tries,
-        `${prettyNumber(num)} out of dollars. Rotating to ${prettyNumber(numbers[nextIdx])}...`,
+        `${prettyNumber(num)} has no sufficient balance. Switching to ${prettyNumber(numbers[nextIdx])}...`,
+        150,
       );
       return;
     }
@@ -832,16 +1072,26 @@ export default function App() {
           switched,
           curLoop.tries,
           `SIM limit reached. Switching to ${switched.label} (same PIN) & dialing ${exchangeCode(num, curState.amount)}...`,
+          180,
         );
       } else {
-        stopLoop(LIMIT_ALERT_SOMALI, true, true);
+        stopLoop(getLimitStopMessage(), true, true);
       }
       return;
     }
 
     if (kind === PopupKind.NETWORK) {
       setRawUssdResponse('');
-      appendLog('ussd', 'warn', `Network / MMI error on ${prettyNumber(num)} (E). Re-dialing same exchanger.`);
+      if (isWrongPinError(trimmedText)) {
+        appendLog('ussd', 'error', `Wrong eDahab PIN reported on ${prettyNumber(num)}.`);
+        stopLoop('Wrong eDahab PIN — check your saved PIN in Buy setup.', true);
+        return;
+      }
+      appendLog(
+        'ussd',
+        'warn',
+        `Error pop-up on ${prettyNumber(num)} — OK pressed. Retrying cleanly.`,
+      );
       if (curLoop.stopping) {
         stopLoop('Stopped by user', false);
         return;
@@ -850,14 +1100,18 @@ export default function App() {
         safeIndex,
         activeSim,
         curLoop.tries,
-        `Network / MMI error on ${prettyNumber(num)}. Re-dialing ${exchangeCode(num, curState.amount)}...`,
-        1500,
+        `Error cleared (OK) on ${prettyNumber(num)}. Re-dialing ${exchangeCode(num, curState.amount)}...`,
+        260,
       );
       return;
     }
 
     setRawUssdResponse('');
-    appendLog('ussd', 'warn', `Unrecognized response on ${prettyNumber(num)} (G). Staying on same exchanger.`);
+    appendLog(
+      'ussd',
+      'warn',
+      `Closed pop-up on ${prettyNumber(num)} — retrying same exchanger.`,
+    );
     if (curLoop.stopping) {
       stopLoop('Stopped by user', false);
       return;
@@ -866,13 +1120,16 @@ export default function App() {
       safeIndex,
       activeSim,
       curLoop.tries,
-      `Unrecognized popup — keeping ${prettyNumber(num)} and re-dialing ${exchangeCode(num, curState.amount)}...`,
-      1400,
+      `Pop-up closed (OK). Re-dialing ${exchangeCode(num, curState.amount)}...`,
+      260,
     );
   };
 
-  onUssdPopupRef.current = (rawText: string) => {
-    processRealUssdResponse(rawText);
+  onUssdPopupRef.current = (rawText: string, isTerminal?: boolean) => {
+    processRealUssdResponse(rawText, undefined, isTerminal);
+  };
+  onUssdClosedRef.current = () => {
+    proceedToScheduledDial();
   };
 
   const handleStart = async () => {
@@ -905,6 +1162,7 @@ export default function App() {
     if (countToday >= DAILY_LIMIT) {
       const switched = tryAutoSwitchSim(selectedSim.subId, false);
       if (!switched) {
+        setLimitAlertMessage(getLimitStopMessage());
         setShowLimitAlert(true);
         return;
       }
@@ -1753,7 +2011,7 @@ export default function App() {
                           Auto-switch SIM on limit
                         </div>
                         <div className="text-xs text-[var(--text-muted)]">
-                          Switch SIM card with same PIN at {DAILY_LIMIT}/{DAILY_LIMIT} &amp; keep buying
+                          Switches to next SIM on company limit; stops if all SIMs reach limit
                         </div>
                       </div>
                     </div>
@@ -1936,7 +2194,7 @@ export default function App() {
       {showLimitAlert && (
         <ConfirmDialog
           title={`Daily limit reached (${DAILY_LIMIT}/${DAILY_LIMIT})`}
-          body={LIMIT_ALERT_SOMALI}
+          body={limitAlertMessage}
           confirmLabel="OK"
           destructive
           onConfirm={() => setShowLimitAlert(false)}

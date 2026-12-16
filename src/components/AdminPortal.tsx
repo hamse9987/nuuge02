@@ -22,6 +22,10 @@ import {
   Mail,
   Download,
   Share2,
+  UserPlus,
+  Lock,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import { NuugeLogo } from './NuugeLogo';
 import { ConfirmDialog } from './Sheets';
@@ -32,6 +36,7 @@ import {
   apiAdminActivateUserNow,
   apiAdminClaim,
   apiAdminCreateKey,
+  apiAdminCreateUser,
   apiAdminDeleteKey,
   apiAdminDeleteUser,
   apiAdminIssueKeyForUser,
@@ -39,6 +44,7 @@ import {
   apiAdminOverview,
   apiAdminSaveSupportContact,
   apiAdminSetUserMaxDevices,
+  apiAdminSetUserPassword,
   apiAdminStatus,
   apiAdminUnbindKey,
   apiAdminUnbindUserDevice,
@@ -49,6 +55,7 @@ import {
   exportOwnerPairingCode,
   getApiBase,
   getCustomApiBase,
+  getSuggestedSharedOrigin,
   importOfflineCustomerRequest,
   importOwnerPairingCode,
   KeyStatus,
@@ -69,6 +76,8 @@ interface AdminPortalProps {
 function getPublicAppOrigin(): string {
   const apiBase = getApiBase();
   if (apiBase) return apiBase;
+  const suggested = getSuggestedSharedOrigin();
+  if (suggested) return suggested;
   if (typeof window !== 'undefined') return window.location.origin;
   return '';
 }
@@ -89,6 +98,19 @@ function getOriginKind(origin: string): 'local' | 'dev-preview' | 'public' {
   return 'public';
 }
 
+function getRegistrationLink(): string {
+  const origin = getPublicAppOrigin();
+  const kind = getOriginKind(origin);
+  if (kind === 'local') {
+    return DEFAULT_APK_URL;
+  }
+  const serverParam = getApiBase();
+  if (serverParam) {
+    return `${origin}/?register=1&server=${encodeURIComponent(serverParam)}`;
+  }
+  return `${origin}/?register=1`;
+}
+
 function getAppDownloadLink(): string {
   return DEFAULT_APK_URL;
 }
@@ -101,18 +123,22 @@ function getAdminPortalLink(): string {
 function buildAppDownloadMessage(): string {
   const origin = getPublicAppOrigin();
   const originKind = getOriginKind(origin);
-  const lines = [
-    'Soo deji oo ku shub Nuuge Android APK:',
-    DEFAULT_APK_URL,
-  ];
+  const regLink = getRegistrationLink();
+  const lines: string[] = [];
 
-  if (originKind === 'public') {
-    lines.push('', 'Ama ka fur browser-kaaga si toos ah:', `${origin}/?register=1`);
+  if (originKind !== 'local') {
+    lines.push(
+      'Ka fur link-gan browser-kaaga si aad isu diiwaangeliso (xogtaadu toos ayay Admin-ka ugu dhacaysaa):',
+      regLink,
+      '',
+    );
   }
 
   lines.push(
+    'Ama soo deji Nuuge Android APK:',
+    DEFAULT_APK_URL,
     '',
-    'Markaad ku shubto app-ka, buuxi xogtaada ka dibna taabo Send via WhatsApp si Admin-ku kuugu soo diro Active Key.',
+    'Markaad isdiiwaangeliso, sug inta Admin-ku kuu soo dirayo Active Key ama taabo Send via WhatsApp.',
   );
   return lines.join('\n');
 }
@@ -120,7 +146,7 @@ function buildAppDownloadMessage(): string {
 function buildSendMessage(key: ActivationKeyRecord): string {
   const origin = getPublicAppOrigin();
   const originKind = getOriginKind(origin);
-  if (originKind === 'public') {
+  if (originKind !== 'local') {
     const activateLink = `${origin}/?activate=${encodeURIComponent(key.keyCode)}`;
     return `Nuuge Active Key for ${key.recipientName}: ${key.keyCode}\nSign in with your email & password, then enter this key or open: ${activateLink}`;
   }
@@ -157,10 +183,40 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [keyFilter, setKeyFilter] = useState<'all' | KeyStatus>('all');
   const [search, setSearch] = useState('');
 
+  // Create User (Email & Password) Form
+  const [newUserName, setNewUserName] = useState('');
+  const [newUserEmail, setNewUserEmail] = useState('');
+  const [newUserPhone, setNewUserPhone] = useState('');
+  const [newUserPassword, setNewUserPassword] = useState('');
+  const [showNewUserPassword, setShowNewUserPassword] = useState(false);
+  const [newUserValidDays, setNewUserValidDays] = useState('30');
+  const [newUserMaxDevices, setNewUserMaxDevices] = useState(1);
+  const [newUserActivateNow, setNewUserActivateNow] = useState(true);
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [createUserError, setCreateUserError] = useState<string | null>(null);
+  const [createdUserSummary, setCreatedUserSummary] = useState<{
+    user: AdminUserRecord;
+    password: string;
+    key: ActivationKeyRecord | null;
+  } | null>(null);
+
+  // Inline Set User Password
+  const [editingPasswordUserId, setEditingPasswordUserId] = useState<string | null>(null);
+  const [editingPasswordValue, setEditingPasswordValue] = useState('');
+  const [showEditingPassword, setShowEditingPassword] = useState(false);
+  const [savingPasswordUserId, setSavingPasswordUserId] = useState<string | null>(null);
+  const [updatingMaxDevicesId, setUpdatingMaxDevicesId] = useState<string | null>(null);
+  const [passwordEditFeedback, setPasswordEditFeedback] = useState<{
+    userId: string;
+    ok: boolean;
+    text: string;
+  } | null>(null);
+
   // Generate Key Form
   const [recipientName, setRecipientName] = useState('');
   const [recipientContact, setRecipientContact] = useState('');
   const [validDays, setValidDays] = useState('30');
+  const [keyMaxDevices, setKeyMaxDevices] = useState(1);
   const [notes, setNotes] = useState('');
   const [creating, setCreating] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -345,7 +401,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
         recipientName: recipientName.trim(),
         recipientContact: recipientContact.trim(),
         validDays: validDays === 'lifetime' ? null : Number(validDays),
-        maxDevices: 1,
+        maxDevices: keyMaxDevices,
         notes: notes.trim(),
       });
       if (!data.ok || !data.key) {
@@ -357,6 +413,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       setRecipientName('');
       setRecipientContact('');
       setNotes('');
+      setKeyMaxDevices(1);
     } finally {
       setCreating(false);
     }
@@ -402,12 +459,121 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
     }
   };
 
-  const updateUserMaxDevices = async (id: string, maxDevices: number) => {
+  const updateUserMaxDevices = async (user: AdminUserRecord, maxDevices: number) => {
     if (!adminToken) return;
-    const data = await apiAdminSetUserMaxDevices(adminToken, id, maxDevices);
-    if (data.ok && data.user) {
-      setUsers((prev) => prev.map((u) => (u.id === id ? data.user! : u)));
-      void fetchOverview();
+    setUpdatingMaxDevicesId(user.id);
+    try {
+      const data = await apiAdminSetUserMaxDevices(adminToken, user.id, maxDevices);
+      if (data.ok && data.user) {
+        setUsers((prev) => prev.map((u) => (u.id === user.id ? data.user! : u)));
+        setKeys((prev) =>
+          prev.map((k) =>
+            k.assignedEmail === user.email && k.status !== 'revoked'
+              ? {
+                  ...k,
+                  maxDevices,
+                  boundDevices:
+                    k.boundDevices.length > maxDevices
+                      ? k.boundDevices.slice(0, maxDevices)
+                      : k.boundDevices,
+                }
+              : k,
+          ),
+        );
+      }
+    } finally {
+      setUpdatingMaxDevicesId(null);
+    }
+  };
+
+  const handleCreateUser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!adminToken) return;
+    setCreateUserError(null);
+    if (!newUserEmail.trim()) {
+      setCreateUserError('Enter customer email.');
+      return;
+    }
+    if (newUserPassword.length < 6) {
+      setCreateUserError('Password must be at least 6 characters.');
+      return;
+    }
+    setCreatingUser(true);
+    try {
+      const parsedValidDays: number | 'lifetime' | 'none' =
+        newUserValidDays === 'none'
+          ? 'none'
+          : newUserValidDays === 'lifetime'
+            ? 'lifetime'
+            : Number(newUserValidDays);
+      const res = await apiAdminCreateUser(adminToken, {
+        email: newUserEmail.trim(),
+        fullName: newUserName.trim(),
+        phone: newUserPhone.trim(),
+        password: newUserPassword,
+        validDays: parsedValidDays,
+        activateNow: parsedValidDays !== 'none' && newUserActivateNow,
+        maxDevices: newUserMaxDevices,
+      });
+      if (!res.ok || !res.user) {
+        setCreateUserError(res.error || 'Could not create user.');
+        return;
+      }
+      const createdKey = res.key ?? null;
+      setUsers((prev) => [res.user!, ...prev]);
+      if (createdKey) {
+        setKeys((prev) => [createdKey, ...prev]);
+      }
+      setCreatedUserSummary({
+        user: res.user,
+        password: newUserPassword,
+        key: createdKey,
+      });
+      setNewUserName('');
+      setNewUserEmail('');
+      setNewUserPhone('');
+      setNewUserPassword('');
+      setNewUserMaxDevices(1);
+    } finally {
+      setCreatingUser(false);
+    }
+  };
+
+  const handleSaveUserPassword = async (userId: string) => {
+    if (!adminToken) return;
+    if (editingPasswordValue.length < 6) {
+      setPasswordEditFeedback({
+        userId,
+        ok: false,
+        text: 'Password must be at least 6 characters.',
+      });
+      return;
+    }
+    setSavingPasswordUserId(userId);
+    setPasswordEditFeedback(null);
+    try {
+      const res = await apiAdminSetUserPassword(adminToken, userId, editingPasswordValue);
+      if (!res.ok || !res.user) {
+        setPasswordEditFeedback({
+          userId,
+          ok: false,
+          text: res.error || 'Could not update password.',
+        });
+        return;
+      }
+      setUsers((prev) => prev.map((u) => (u.id === userId ? res.user! : u)));
+      setEditingPasswordUserId(null);
+      setEditingPasswordValue('');
+      setPasswordEditFeedback({
+        userId,
+        ok: true,
+        text: 'Password updated.',
+      });
+      window.setTimeout(() => {
+        setPasswordEditFeedback((prev) => (prev?.userId === userId ? null : prev));
+      }, 2500);
+    } finally {
+      setSavingPasswordUserId(null);
     }
   };
 
@@ -883,32 +1049,32 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
                   <div className="space-y-1.5">
                     <label className="block text-[11px] font-semibold text-[var(--text-muted)]">
-                      Customer App &amp; Registration Link
+                      Customer Registration Link (toos ayuu kuugu soo dhacayaa)
                     </label>
                     <input
                       type="text"
                       readOnly
-                      value={getAppDownloadLink()}
-                      aria-label="Nuuge customer registration and app link"
+                      value={getRegistrationLink()}
+                      aria-label="Nuuge customer registration link"
                       className="w-full px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-tabular text-[var(--text-primary)] truncate"
                     />
-                    {getOriginKind(getPublicAppOrigin()) !== 'public' && (
+                    {getOriginKind(getPublicAppOrigin()) === 'local' && (
                       <p className="text-[11px] text-[var(--text-muted)] bg-[var(--bg-muted)] px-3 py-2 rounded-xl leading-relaxed">
-                        Link-gan waa midka APK-ga offline-ka ah. Qofku wuu soo dejisan karaa kuna shuban karaa mobile-kiisa, ka dibna fariinta diiwaangelinta (<code className="font-mono-tabular">NUUGE-REQ:...</code>) ayuu WhatsApp kuugu soo dirayaa.
+                        Haddii aadan server URL hoose ku xidhin, qofka APK-ga isticmaalaya wuxuu fariinta diiwaangelinta (<code className="font-mono-tabular">NUUGE-REQ:...</code>) WhatsApp kuugu soo dirayaa.
                       </p>
                     )}
                     <div className="flex flex-wrap gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => copyText('app-dl-link', getAppDownloadLink())}
+                        onClick={() => copyText('app-reg-link', getRegistrationLink())}
                         className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-semibold hover:bg-[var(--accent-hover)] transition-colors"
                       >
-                        {copiedId === 'app-dl-link' ? (
+                        {copiedId === 'app-reg-link' ? (
                           <Check className="w-3.5 h-3.5" />
                         ) : (
                           <Copy className="w-3.5 h-3.5" />
                         )}
-                        {copiedId === 'app-dl-link' ? 'Link Copied!' : 'Copy Customer Link'}
+                        {copiedId === 'app-reg-link' ? 'Link Copied!' : 'Copy Registration Link'}
                       </button>
                       <a
                         href={`https://wa.me/?text=${encodeURIComponent(buildAppDownloadMessage())}`}
@@ -920,7 +1086,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         WhatsApp
                       </a>
                       <a
-                        href={`mailto:?subject=${encodeURIComponent('Download & Register on Nuuge')}&body=${encodeURIComponent(buildAppDownloadMessage())}`}
+                        href={`mailto:?subject=${encodeURIComponent('Register on Nuuge')}&body=${encodeURIComponent(buildAppDownloadMessage())}`}
                         className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--bg-muted)] text-[var(--text-primary)] text-xs font-semibold"
                       >
                         <Mail className="w-3.5 h-3.5" />
@@ -928,6 +1094,73 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       </a>
                     </div>
                   </div>
+
+                  <div className="pt-2 border-t border-[var(--border-hairline)] space-y-1.5">
+                    <label className="block text-[11px] font-semibold text-[var(--text-muted)]">
+                      Android APK Download Link
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        readOnly
+                        value={getAppDownloadLink()}
+                        aria-label="Nuuge APK download link"
+                        className="flex-1 px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-tabular text-[var(--text-primary)] truncate"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => copyText('app-dl-link', getAppDownloadLink())}
+                        className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[var(--bg-muted)] hover:bg-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)] shrink-0"
+                      >
+                        {copiedId === 'app-dl-link' ? (
+                          <Check className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        {copiedId === 'app-dl-link' ? 'Copied' : 'Copy APK'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {getSuggestedSharedOrigin() && getCustomApiBase() !== getSuggestedSharedOrigin() && (
+                    <div className="p-3 rounded-xl bg-[var(--warn-tint)] text-[var(--warn)] space-y-2">
+                      <p className="text-[11px] leading-relaxed font-medium">
+                        Macaamiishu waxay iska diiwaangeliyaan <strong>Shared App Server</strong>. Taabo badhankan si Admin-kaaga toos loogu xidho oo aad u aragto qof kasta oo isdiiwaangeliya:
+                      </p>
+                      <button
+                        type="button"
+                        disabled={serverConnectBusy}
+                        onClick={async () => {
+                          const shared = getSuggestedSharedOrigin();
+                          if (!shared) return;
+                          setServerConnectBusy(true);
+                          setServerConnectFeedback(null);
+                          try {
+                            const saved = setCustomApiBase(shared);
+                            setCustomServerUrl(saved);
+                            const statusRes = await apiAdminStatus(null);
+                            if (statusRes.offline || statusRes.offlineMode) {
+                              setServerConnectFeedback({
+                                ok: false,
+                                text: `Shared App server lama gaadhi karo (${statusRes.offlineReason || 'Offline'}).`,
+                              });
+                              return;
+                            }
+                            setServerConnectFeedback({
+                              ok: true,
+                              text: 'Waa lagu xidhay Shared App server-ka! Ku soo gal Admin si aad u aragto dhammaan macaamiisha.',
+                            });
+                            onSetAdminToken(null);
+                          } finally {
+                            setServerConnectBusy(false);
+                          }
+                        }}
+                        className="w-full py-2 px-3 rounded-lg bg-[var(--accent-primary)] text-white text-xs font-semibold hover:bg-[var(--accent-hover)] disabled:opacity-50"
+                      >
+                        {serverConnectBusy ? 'Connecting...' : 'Connect to Shared App Server'}
+                      </button>
+                    </div>
+                  )}
 
                   <form
                     onSubmit={async (e) => {
@@ -1164,6 +1397,205 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                   </form>
                 </section>
 
+                {/* Create User (Email & Password — 1 Mobile Only) */}
+                <section className="bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-2xl p-5 space-y-4">
+                  <div className="flex items-start gap-2.5">
+                    <div className="w-9 h-9 rounded-xl bg-[var(--accent-tint)] text-[var(--accent-tint-fg)] flex items-center justify-center shrink-0">
+                      <UserPlus className="w-4 h-4" />
+                    </div>
+                    <div>
+                      <h2 className="font-display text-base font-bold">Create User (Email &amp; Password)</h2>
+                      <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                        Samee macmiil leh Email &amp; Password — caadiyan waxay ku xidhmaysaa <strong>1 mobile keliya</strong>, adiga ayaana u ogolaan kara mobiles badan haddaad rabto.
+                      </p>
+                    </div>
+                  </div>
+                  <form onSubmit={handleCreateUser} className="space-y-3">
+                    <div>
+                      <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                        Full Name
+                      </label>
+                      <input
+                        type="text"
+                        value={newUserName}
+                        onChange={(e) => {
+                          setNewUserName(e.target.value);
+                          setCreateUserError(null);
+                        }}
+                        placeholder="Tusaale: Axmed Cali"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                        Email
+                      </label>
+                      <input
+                        type="email"
+                        required
+                        value={newUserEmail}
+                        onChange={(e) => {
+                          setNewUserEmail(e.target.value);
+                          setCreateUserError(null);
+                        }}
+                        placeholder="macmiil@gmail.com"
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                        WhatsApp / Phone (optional)
+                      </label>
+                      <input
+                        type="tel"
+                        value={newUserPhone}
+                        onChange={(e) => {
+                          setNewUserPhone(e.target.value);
+                          setCreateUserError(null);
+                        }}
+                        placeholder="25265..."
+                        className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                        User Password
+                      </label>
+                      <div className="relative">
+                        <input
+                          type={showNewUserPassword ? 'text' : 'password'}
+                          required
+                          value={newUserPassword}
+                          onChange={(e) => {
+                            setNewUserPassword(e.target.value);
+                            setCreateUserError(null);
+                          }}
+                          placeholder="Ugu yaraan 6 xaraf"
+                          className="w-full pl-3.5 pr-10 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowNewUserPassword((v) => !v)}
+                          aria-label={showNewUserPassword ? 'Hide password' : 'Show password'}
+                          className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        >
+                          {showNewUserPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                          Active Key Validity
+                        </label>
+                        <select
+                          value={newUserValidDays}
+                          onChange={(e) => setNewUserValidDays(e.target.value)}
+                          className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                        >
+                          <option value="7">7 days</option>
+                          <option value="30">30 days</option>
+                          <option value="90">90 days</option>
+                          <option value="365">1 year</option>
+                          <option value="lifetime">Lifetime</option>
+                          <option value="none">No Key yet</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                          Allowed Mobiles
+                        </label>
+                        <select
+                          value={String(newUserMaxDevices)}
+                          onChange={(e) => setNewUserMaxDevices(Number(e.target.value))}
+                          className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                        >
+                          <option value="1">1 Mobile Only</option>
+                          <option value="2">2 Mobiles</option>
+                          <option value="3">3 Mobiles</option>
+                          <option value="5">5 Mobiles</option>
+                          <option value="10">10 Mobiles</option>
+                        </select>
+                      </div>
+                    </div>
+                    {newUserValidDays !== 'none' && (
+                      <label className="flex items-center gap-2 text-xs text-[var(--text-primary)] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={newUserActivateNow}
+                          onChange={(e) => setNewUserActivateNow(e.target.checked)}
+                          className="rounded border-[var(--border-hairline)] accent-[var(--accent-primary)]"
+                        />
+                        <span>Activate immediately when user signs in</span>
+                      </label>
+                    )}
+                    {createUserError && <p className="text-xs text-[var(--danger)]">{createUserError}</p>}
+                    <button
+                      type="submit"
+                      disabled={creatingUser}
+                      className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[var(--accent-primary)] text-white text-sm font-semibold hover:bg-[var(--accent-hover)] disabled:opacity-40 transition-colors"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                      {creatingUser ? 'Creating...' : 'Create User'}
+                    </button>
+                  </form>
+
+                  {createdUserSummary && (() => {
+                    const maxAllowed = createdUserSummary.user.maxDevices ?? 1;
+                    const credLines = [
+                      `Nuuge Account (${createdUserSummary.user.fullName || createdUserSummary.user.email})`,
+                      `Email: ${createdUserSummary.user.email}`,
+                      `Password: ${createdUserSummary.password}`,
+                      createdUserSummary.key ? `Active Key: ${createdUserSummary.key.keyCode}` : null,
+                      maxAllowed === 1
+                        ? 'Fiiro gaar ah: Email-kan waxaa lagu isticmaali karaa 1 mobile keliya (lama wadaagi karo).'
+                        : `Fiiro gaar ah: Email-kan waxaa loo ogolaaday ilaa ${maxAllowed} mobile.`,
+                    ]
+                      .filter(Boolean)
+                      .join('\n');
+                    const waDigits = sanitizeContactDigits(createdUserSummary.user.phone);
+                    return (
+                      <div className="pt-4 border-t border-[var(--border-hairline)] space-y-2.5">
+                        <div className="text-xs font-semibold text-[var(--accent-primary)]">
+                          {maxAllowed === 1
+                            ? 'User ready — locked to 1 mobile only'
+                            : `User ready — allowed on ${maxAllowed} mobiles`}
+                        </div>
+                        <div className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-tabular space-y-1">
+                          <div>Email: <strong>{createdUserSummary.user.email}</strong></div>
+                          <div>Password: <strong>{createdUserSummary.password}</strong></div>
+                          {createdUserSummary.key && (
+                            <div>Active Key: <strong>{createdUserSummary.key.keyCode}</strong></div>
+                          )}
+                        </div>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => copyText('created-user-creds', credLines)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[var(--bg-muted)]"
+                          >
+                            {copiedId === 'created-user-creds' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                            {copiedId === 'created-user-creds' ? 'Copied' : 'Copy Credentials'}
+                          </button>
+                          <a
+                            href={
+                              waDigits.length >= 7
+                                ? `https://wa.me/${waDigits}?text=${encodeURIComponent(credLines)}`
+                                : `https://wa.me/?text=${encodeURIComponent(credLines)}`
+                            }
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[var(--accent-tint)] text-[var(--accent-tint-fg)]"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            Send WhatsApp
+                          </a>
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </section>
+
                 {/* Generate & Send Key */}
                 <section className="bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-2xl p-5 space-y-4">
                   <h2 className="font-display text-base font-bold">Generate & Send Active Key</h2>
@@ -1195,21 +1627,39 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)]"
                     />
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
-                      Validity
-                    </label>
-                    <select
-                      value={validDays}
-                      onChange={(e) => setValidDays(e.target.value)}
-                      className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
-                    >
-                      <option value="7">7 days</option>
-                      <option value="30">30 days</option>
-                      <option value="90">90 days</option>
-                      <option value="365">1 year</option>
-                      <option value="lifetime">Lifetime</option>
-                    </select>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                        Validity
+                      </label>
+                      <select
+                        value={validDays}
+                        onChange={(e) => setValidDays(e.target.value)}
+                        className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                      >
+                        <option value="7">7 days</option>
+                        <option value="30">30 days</option>
+                        <option value="90">90 days</option>
+                        <option value="365">1 year</option>
+                        <option value="lifetime">Lifetime</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                        Allowed Mobiles
+                      </label>
+                      <select
+                        value={String(keyMaxDevices)}
+                        onChange={(e) => setKeyMaxDevices(Number(e.target.value))}
+                        className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                      >
+                        <option value="1">1 Mobile Only</option>
+                        <option value="2">2 Mobiles</option>
+                        <option value="3">3 Mobiles</option>
+                        <option value="5">5 Mobiles</option>
+                        <option value="10">10 Mobiles</option>
+                      </select>
+                    </div>
                   </div>
                   <div>
                     <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
@@ -1290,7 +1740,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <h2 className="font-display text-base font-bold">
                       Active Keys ({filteredKeys.length})
                     </h2>
-                    <span className="text-xs text-[var(--text-muted)]">1 key = 1 email / phone</span>
+                    <span className="text-xs text-[var(--text-muted)]">1 Mobile Default · Admin Controls Multi-Phone</span>
                   </div>
                   {loading && keys.length === 0 ? (
                     <div className="p-8 text-center text-sm text-[var(--text-muted)]">Loading...</div>
@@ -1325,6 +1775,9 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                               <div className="text-xs font-mono-tabular text-[var(--text-muted)] flex flex-wrap gap-2">
                                 <span className="text-[var(--text-primary)] font-semibold">{item.keyCode}</span>
                                 {item.assignedEmail && <span>· {item.assignedEmail}</span>}
+                                <span>
+                                  · {item.boundDevices.length}/{item.maxDevices} {item.maxDevices === 1 ? 'mobile' : 'mobiles'}
+                                </span>
                                 <span>
                                   · {item.expiresAt ? `Exp ${new Date(item.expiresAt).toLocaleDateString()}` : 'Lifetime'}
                                 </span>
@@ -1523,11 +1976,18 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                 <div className="text-xs text-[var(--text-muted)] font-mono-tabular flex flex-wrap items-center gap-2">
                                   <span className="inline-flex items-center gap-1">
                                     <Smartphone className="w-3.5 h-3.5" />
-                                    {u.allowedDevices && u.allowedDevices.length > 0
-                                      ? `${u.allowedDevices.map((d) => d.deviceName).join(', ')} (${u.allowedDevices.length}/${u.maxDevices ?? 1} phone${(u.maxDevices ?? 1) > 1 ? 's' : ''})`
-                                      : u.boundDeviceId
-                                        ? `${u.boundDeviceName || 'Phone'} (${u.boundDeviceId.slice(0, 8)}…) · 1/${u.maxDevices ?? 1} phone`
-                                        : `No phone locked (max ${u.maxDevices ?? 1})`}
+                                    {(() => {
+                                      const maxAllowed = u.maxDevices ?? 1;
+                                      const devList = u.allowedDevices ?? [];
+                                      if (devList.length > 0) {
+                                        const names = devList.map((d) => d.deviceName).join(', ');
+                                        return `${names} (${devList.length}/${maxAllowed} ${maxAllowed === 1 ? 'mobile' : 'mobiles'})`;
+                                      }
+                                      if (u.boundDeviceId) {
+                                        return `${u.boundDeviceName || 'Phone'} (${u.boundDeviceId.slice(0, 8)}…) · 1/${maxAllowed} ${maxAllowed === 1 ? 'mobile' : 'mobiles'}`;
+                                      }
+                                      return `No phone locked yet (${maxAllowed} ${maxAllowed === 1 ? 'mobile' : 'mobiles'} max)`;
+                                    })()}
                                   </span>
                                   {u.phone && <span>· {u.phone}</span>}
                                   <span>· Registered {new Date(u.createdAt).toLocaleDateString()}</span>
@@ -1535,17 +1995,44 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                               </div>
 
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <select
-                                  aria-label={`Allowed phones for ${u.email}`}
-                                  value={u.maxDevices ?? 1}
-                                  onChange={(e) => updateUserMaxDevices(u.id, Number(e.target.value))}
-                                  className="px-2 py-1.5 text-xs font-medium rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)]"
+                                <label className="inline-flex items-center gap-1 px-2 py-1 text-xs font-semibold rounded-lg bg-[var(--bg-muted)] text-[var(--text-primary)]">
+                                  <Lock className="w-3 h-3 text-[var(--accent-primary)] shrink-0" />
+                                  <select
+                                    aria-label={`Allowed mobiles for ${u.email}`}
+                                    disabled={updatingMaxDevicesId === u.id}
+                                    value={String(u.maxDevices ?? 1)}
+                                    onChange={(e) => updateUserMaxDevices(u, Number(e.target.value))}
+                                    className="bg-transparent text-xs font-semibold focus:outline-none cursor-pointer"
+                                  >
+                                    <option value="1">1 Mobile Only</option>
+                                    <option value="2">Allow 2 Mobiles</option>
+                                    <option value="3">Allow 3 Mobiles</option>
+                                    <option value="5">Allow 5 Mobiles</option>
+                                    <option value="10">Allow 10 Mobiles</option>
+                                    {![1, 2, 3, 5, 10].includes(u.maxDevices ?? 1) && (
+                                      <option value={String(u.maxDevices)}>
+                                        Allow {u.maxDevices} Mobiles
+                                      </option>
+                                    )}
+                                  </select>
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (editingPasswordUserId === u.id) {
+                                      setEditingPasswordUserId(null);
+                                      setEditingPasswordValue('');
+                                    } else {
+                                      setEditingPasswordUserId(u.id);
+                                      setEditingPasswordValue('');
+                                      setPasswordEditFeedback(null);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-lg bg-[var(--bg-muted)] text-[var(--text-primary)]"
                                 >
-                                  <option value={1}>1 Phone only</option>
-                                  <option value={2}>Allow 2 Phones</option>
-                                  <option value={3}>Allow 3 Phones</option>
-                                  <option value={5}>Allow 5 Phones</option>
-                                </select>
+                                  <KeyRound className="w-3.5 h-3.5" />
+                                  Password
+                                </button>
                                 {(u.boundDeviceId || (u.allowedDevices && u.allowedDevices.length > 0)) && (
                                   <button
                                     type="button"
@@ -1592,6 +2079,56 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                 </button>
                               </div>
                             </div>
+
+                            {editingPasswordUserId === u.id && (
+                              <div className="p-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] flex flex-wrap items-center gap-2">
+                                <div className="relative flex-1 min-w-[180px]">
+                                  <input
+                                    type={showEditingPassword ? 'text' : 'password'}
+                                    value={editingPasswordValue}
+                                    onChange={(e) => setEditingPasswordValue(e.target.value)}
+                                    placeholder="New password (min 6 chars)"
+                                    className="w-full pl-3 pr-9 py-1.5 rounded-lg bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs focus:outline-none focus:border-[var(--accent-primary)]"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowEditingPassword((v) => !v)}
+                                    aria-label={showEditingPassword ? 'Hide password' : 'Show password'}
+                                    className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
+                                  >
+                                    {showEditingPassword ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                                  </button>
+                                </div>
+                                <button
+                                  type="button"
+                                  disabled={savingPasswordUserId === u.id}
+                                  onClick={() => handleSaveUserPassword(u.id)}
+                                  className="px-3 py-1.5 rounded-lg bg-[var(--accent-primary)] text-white text-xs font-semibold disabled:opacity-40"
+                                >
+                                  {savingPasswordUserId === u.id ? 'Saving...' : 'Save Password'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingPasswordUserId(null);
+                                    setEditingPasswordValue('');
+                                  }}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[var(--bg-muted)] text-xs font-medium text-[var(--text-muted)]"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            )}
+
+                            {passwordEditFeedback?.userId === u.id && (
+                              <p
+                                className={`text-xs font-medium ${
+                                  passwordEditFeedback.ok ? 'text-[var(--accent-primary)]' : 'text-[var(--danger)]'
+                                }`}
+                              >
+                                {passwordEditFeedback.text}
+                              </p>
+                            )}
 
                             {/* Direct Generate / Send Key Action Bar right on the user row */}
                             <div className="pt-2.5 border-t border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2.5">

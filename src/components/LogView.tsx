@@ -8,7 +8,7 @@ interface LogViewProps {
   onClearLogs: () => void;
 }
 
-export const LogView: React.FC<LogViewProps> = ({ logs, onClearLogs }) => {
+export const LogView: React.FC<LogViewProps> = React.memo(({ logs, onClearLogs }) => {
   const [filter, setFilter] = useState<'all' | LogLevel>('all');
   const [query, setQuery] = useState('');
   const [confirmClear, setConfirmClear] = useState(false);
@@ -168,4 +168,4 @@ export const LogView: React.FC<LogViewProps> = ({ logs, onClearLogs }) => {
       )}
     </div>
   );
-};
+});

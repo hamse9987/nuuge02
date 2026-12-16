@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { classifyPopup, parseReceipt, POPUP_METADATA, PopupKind } from '../core/popups';
 import { formatThousands } from '../core/numbers';
 
-export const UssdTesterView: React.FC = () => {
+export const UssdTesterView: React.FC = React.memo(() => {
   const [rawText, setRawText] = useState('');
   const kind = classifyPopup(rawText);
   const meta = POPUP_METADATA[kind];
@@ -91,4 +91,4 @@ export const UssdTesterView: React.FC = () => {
       </div>
     </div>
   );
-};
+});

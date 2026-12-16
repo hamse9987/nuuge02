@@ -23,7 +23,7 @@ const accessibilityXml = `<?xml version="1.0" encoding="utf-8"?>
     android:accessibilityFeedbackType="feedbackGeneric"
     android:accessibilityFlags="flagDefault|flagRetrieveInteractiveWindows|flagReportViewIds"
     android:canRetrieveWindowContent="true"
-    android:notificationTimeout="0"
+    android:notificationTimeout="40"
     android:description="@string/nuuge_accessibility_description" />
 `;
 fs.writeFileSync(path.join(XML_DIR, 'nuuge_accessibility_service.xml'), accessibilityXml, 'utf8');
@@ -168,10 +168,18 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
     private static volatile long dialEpoch = 0L;
     private static String lastText = "";
     private static long lastHandledAt = 0L;
+    private static long lastContentEventAt = 0L;
     private static boolean pinTypedForCurrentDial = false;
     private static boolean pinRetryInFlight = false;
     private static int pinReentryCountForCurrentDial = 0;
     private static boolean finalPopupHandledForCurrentDial = false;
+
+    private static final class TreeScan {
+        final StringBuilder text = new StringBuilder();
+        boolean hasEditText = false;
+        boolean hasProgressBar = false;
+        boolean hasOkButton = false;
+    }
 
     private Button stopOverlayButton = null;
     private boolean overlayAttached = false;
@@ -190,6 +198,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         cancelPendingAction();
         lastText = "";
         lastHandledAt = 0L;
+        lastContentEventAt = 0L;
         pinTypedForCurrentDial = false;
         pinRetryInFlight = false;
         pinReentryCountForCurrentDial = 0;
@@ -353,24 +362,78 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         return false;
     }
 
+    private static boolean isIgnoredUiPackage(String pkg) {
+        if (pkg == null || pkg.isEmpty()) return false;
+        return pkg.contains("${APP_ID}")
+            || pkg.contains("inputmethod")
+            || pkg.contains("keyboard")
+            || pkg.contains("gboard")
+            || pkg.contains("swiftkey")
+            || pkg.contains("launcher");
+    }
+
+    private static void scanTreeSinglePass(AccessibilityNodeInfo node, TreeScan out, int depth) {
+        if (node == null || depth > 14) return;
+        CharSequence cls = node.getClassName();
+        String clsLower = cls != null ? cls.toString().toLowerCase(Locale.ROOT) : "";
+        boolean isButton = clsLower.contains("button");
+        boolean isEdit = clsLower.contains("edittext") || node.isEditable();
+        if (isEdit) {
+            out.hasEditText = true;
+        } else if (clsLower.contains("progressbar")) {
+            out.hasProgressBar = true;
+        } else if (isButton) {
+            if (node.isClickable() && node.isEnabled()) {
+                CharSequence rawTxt = node.getText() != null ? node.getText() : node.getContentDescription();
+                if (rawTxt != null) {
+                    String txt = rawTxt.toString().trim().toLowerCase(Locale.ROOT);
+                    if (txt.equals("ok") || txt.equals("dismiss") || txt.equals("close") || txt.equals("got it")
+                        || txt.contains("ok") || txt.contains("dismiss") || txt.contains("close") || txt.contains("got it")) {
+                        out.hasOkButton = true;
+                    }
+                }
+            }
+        } else if (node.getText() != null) {
+            String s = node.getText().toString().trim();
+            if (!s.isEmpty()) {
+                if (out.text.length() > 0) out.text.append(' ');
+                out.text.append(s);
+            }
+        }
+        int childCount = node.getChildCount();
+        for (int i = 0; i < childCount; i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                scanTreeSinglePass(child, out, depth + 1);
+                child.recycle();
+            }
+        }
+    }
+
     private AccessibilityNodeInfo findBestUssdRoot(String eventPkg) {
+        return findBestUssdRoot(eventPkg, new TreeScan());
+    }
+
+    private AccessibilityNodeInfo findBestUssdRoot(String eventPkg, TreeScan outScan) {
         AccessibilityNodeInfo active = getRootInActiveWindow();
         boolean activeIsKeyguard = false;
         if (active != null) {
             CharSequence p = active.getPackageName();
             String activePkg = p != null ? p.toString().toLowerCase(Locale.ROOT) : eventPkg;
             activeIsKeyguard = isKeyguardNode(active, activePkg, 0);
-            if (!activePkg.contains("${APP_ID}")
-                && !activePkg.contains("inputmethod")
-                && !activePkg.contains("keyboard")
-                && !activeIsKeyguard) {
-                List<String> texts = new ArrayList<>();
-                collectTexts(active, texts);
-                String lower = String.join(" ", texts).toLowerCase(Locale.ROOT);
+            if (!isIgnoredUiPackage(activePkg) && !activeIsKeyguard) {
+                TreeScan activeScan = new TreeScan();
+                scanTreeSinglePass(active, activeScan, 0);
+                String lower = activeScan.text.toString().toLowerCase(Locale.ROOT);
                 boolean telecom = isTelecomPkg(activePkg);
                 if (looksLikeEdahabOrUssd(telecom, lower)
                     || (telecom && !activePkg.contains("systemui")
-                        && (hasEditText(active) || hasOkButton(active) || hasProgressWidget(active)))) {
+                        && (activeScan.hasEditText || activeScan.hasOkButton || activeScan.hasProgressBar))) {
+                    outScan.text.setLength(0);
+                    outScan.text.append(activeScan.text);
+                    outScan.hasEditText = activeScan.hasEditText;
+                    outScan.hasProgressBar = activeScan.hasProgressBar;
+                    outScan.hasOkButton = activeScan.hasOkButton;
                     return active;
                 }
             }
@@ -387,21 +450,23 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                         if (root == null) continue;
                         CharSequence p = root.getPackageName();
                         String winPkg = p != null ? p.toString().toLowerCase(Locale.ROOT) : "";
-                        if (winPkg.contains("${APP_ID}")
-                            || winPkg.contains("inputmethod")
-                            || winPkg.contains("keyboard")
-                            || isKeyguardNode(root, winPkg, 0)) {
+                        if (isIgnoredUiPackage(winPkg) || isKeyguardNode(root, winPkg, 0)) {
                             root.recycle();
                             continue;
                         }
-                        List<String> texts = new ArrayList<>();
-                        collectTexts(root, texts);
-                        String lower = String.join(" ", texts).toLowerCase(Locale.ROOT);
+                        TreeScan winScan = new TreeScan();
+                        scanTreeSinglePass(root, winScan, 0);
+                        String lower = winScan.text.toString().toLowerCase(Locale.ROOT);
                         boolean telecom = isTelecomPkg(winPkg);
                         if (looksLikeEdahabOrUssd(telecom, lower)
                             || (MainActivity.isDialBusy() && telecom && !winPkg.contains("systemui")
-                                && (hasEditText(root) || hasOkButton(root) || hasProgressWidget(root)))) {
+                                && (winScan.hasEditText || winScan.hasOkButton || winScan.hasProgressBar))) {
                             if (active != null) active.recycle();
+                            outScan.text.setLength(0);
+                            outScan.text.append(winScan.text);
+                            outScan.hasEditText = winScan.hasEditText;
+                            outScan.hasProgressBar = winScan.hasProgressBar;
+                            outScan.hasOkButton = winScan.hasOkButton;
                             return root;
                         }
                         root.recycle();
@@ -414,6 +479,9 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         if (activeIsKeyguard && active != null) {
             active.recycle();
             return null;
+        }
+        if (active != null && outScan.text.length() == 0 && !outScan.hasEditText && !outScan.hasOkButton && !outScan.hasProgressBar) {
+            scanTreeSinglePass(active, outScan, 0);
         }
         return active;
     }
@@ -429,7 +497,23 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         }
         CharSequence pkgCs = event.getPackageName();
         String eventPkg = pkgCs != null ? pkgCs.toString().toLowerCase(Locale.ROOT) : "";
-        AccessibilityNodeInfo root = findBestUssdRoot(eventPkg);
+        if (isIgnoredUiPackage(eventPkg)) {
+            return;
+        }
+        int evType = event.getEventType();
+        if (evType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            if (!eventPkg.isEmpty() && !isTelecomPkg(eventPkg)) {
+                return;
+            }
+            long nowEv = System.currentTimeMillis();
+            if ((nowEv - lastContentEventAt) < 80L) {
+                return;
+            }
+            lastContentEventAt = nowEv;
+        }
+
+        TreeScan scan = new TreeScan();
+        AccessibilityNodeInfo root = findBestUssdRoot(eventPkg, scan);
         if (root == null) {
             return;
         }
@@ -437,22 +521,20 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             CharSequence rootPkgCs = root.getPackageName();
             String pkg = rootPkgCs != null ? rootPkgCs.toString().toLowerCase(Locale.ROOT) : eventPkg;
             // Ignore our own Nuuge window or SystemUI lockscreen keyguard
-            if (pkg.contains("${APP_ID}") || isKeyguardNode(root, pkg, 0)) {
+            if (isIgnoredUiPackage(pkg) || isKeyguardNode(root, pkg, 0)) {
                 return;
             }
 
-            List<String> texts = new ArrayList<>();
-            collectTexts(root, texts);
-            if (texts.isEmpty() && !hasEditText(root)) {
+            String joined = scan.text.toString().replaceAll("\\\\s+", " ").trim();
+            boolean hasEditableField = scan.hasEditText;
+            boolean hasProgressBar = scan.hasProgressBar;
+            boolean hasOkActionButton = scan.hasOkButton;
+            if (joined.isEmpty() && !hasEditableField) {
                 return;
             }
 
-            String joined = String.join(" ", texts).replaceAll("\\\\s+", " ").trim();
             String lower = joined.toLowerCase(Locale.ROOT);
             boolean telecomPkg = isTelecomPkg(pkg);
-            boolean hasEditableField = hasEditText(root);
-            boolean hasProgressBar = hasProgressWidget(root);
-            boolean hasOkActionButton = hasOkButton(root);
 
             if (!looksLikeEdahabOrUssd(telecomPkg, lower)
                 && !(MainActivity.isDialBusy() && telecomPkg && !pkg.contains("systemui") && (hasEditableField || hasOkActionButton || hasProgressBar))) {
@@ -493,7 +575,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 }) || (hasEditableField && (telecomPkg || looksLikeEdahabOrUssd(telecomPkg, lower)))
             );
             boolean isGenericOkDialog = !isSuccess && !isDailyLimit && !isNoDollars && !isWrongPin && !isErrorPopup
-                && !isRunning && !isPinPrompt && !hasEditableField && hasOkActionButton;
+                && !isRunning && !isPinPrompt && !hasEditableField && !hasProgressBar && !joined.isEmpty() && hasOkActionButton;
             boolean isFinalPopup = isSuccess || isDailyLimit || isNoDollars || isErrorPopup || isGenericOkDialog;
 
             long now = System.currentTimeMillis();
@@ -781,7 +863,8 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         if (!MainActivity.isLoopActive() || dialEpoch != expectedEpoch) {
             return;
         }
-        AccessibilityNodeInfo okRoot = immediateRoot != null ? immediateRoot : findBestUssdRoot("");
+        TreeScan unusedScan = new TreeScan();
+        AccessibilityNodeInfo okRoot = immediateRoot != null ? immediateRoot : findBestUssdRoot("", unusedScan);
         boolean shouldRecycle = (immediateRoot == null && okRoot != null);
         boolean clicked = false;
         if (okRoot != null) {
@@ -802,15 +885,60 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 }
             }
         }
-        if (!clicked && attempt < 10) {
+        if (!clicked && attempt < 12) {
             pendingAction = () -> {
                 pendingAction = null;
                 attemptClickOkAndWaitClose(null, expectedEpoch, attempt + 1);
             };
-            mainHandler.postDelayed(pendingAction, 20L);
+            mainHandler.postDelayed(pendingAction, 60L);
             return;
         }
         scheduleWaitDialogClosed(expectedEpoch, 0);
+    }
+
+    private boolean isAnyUssdWindowStillOpen() {
+        AccessibilityNodeInfo active = getRootInActiveWindow();
+        if (active != null) {
+            try {
+                CharSequence p = active.getPackageName();
+                String pkg = p != null ? p.toString().toLowerCase(Locale.ROOT) : "";
+                if (!isIgnoredUiPackage(pkg) && !isKeyguardNode(active, pkg, 0)) {
+                    if (hasOkButton(active) || hasEditText(active) || hasProgressWidget(active)
+                        || (isTelecomPkg(pkg) && !pkg.contains("systemui"))) {
+                        return true;
+                    }
+                }
+            } finally {
+                active.recycle();
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            try {
+                List<AccessibilityWindowInfo> windows = getWindows();
+                if (windows != null) {
+                    for (int i = windows.size() - 1; i >= 0; i--) {
+                        AccessibilityWindowInfo win = windows.get(i);
+                        if (win == null) continue;
+                        AccessibilityNodeInfo root = win.getRoot();
+                        if (root == null) continue;
+                        try {
+                            CharSequence p = root.getPackageName();
+                            String pkg = p != null ? p.toString().toLowerCase(Locale.ROOT) : "";
+                            if (!isIgnoredUiPackage(pkg) && !isKeyguardNode(root, pkg, 0)
+                                && isTelecomPkg(pkg) && !pkg.contains("systemui")
+                                && (hasOkButton(root) || hasEditText(root) || hasProgressWidget(root))) {
+                                return true;
+                            }
+                        } finally {
+                            root.recycle();
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+                // Ignore window query failure
+            }
+        }
+        return false;
     }
 
     private void scheduleWaitDialogClosed(final long expectedEpoch, final int pollAttempt) {
@@ -819,26 +947,37 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             if (!MainActivity.isLoopActive() || dialEpoch != expectedEpoch) {
                 return;
             }
-            boolean dialogStillOpen = false;
-            AccessibilityNodeInfo root = getRootInActiveWindow();
-            if (root != null) {
-                try {
-                    CharSequence p = root.getPackageName();
-                    String pkg = p != null ? p.toString().toLowerCase(Locale.ROOT) : "";
-                    if (!pkg.contains("${APP_ID}")) {
-                        dialogStillOpen = hasOkButton(root) || hasEditText(root) || isTelecomPkg(pkg);
+            boolean dialogStillOpen = isAnyUssdWindowStillOpen();
+            if (dialogStillOpen && pollAttempt < 40) {
+                // If dialog is still visible after 1.5s, try tapping OK once more cleanly
+                if (pollAttempt == 15) {
+                    TreeScan unused = new TreeScan();
+                    AccessibilityNodeInfo retryRoot = findBestUssdRoot("", unused);
+                    if (retryRoot != null) {
+                        try {
+                            boolean clicked = clickButtonMatching(retryRoot, new String[]{"ok", "dismiss", "close", "got it"});
+                            if (!clicked) {
+                                clickButtonByViewId(retryRoot, "android:id/button1");
+                            }
+                        } finally {
+                            retryRoot.recycle();
+                        }
                     }
-                } finally {
-                    root.recycle();
                 }
-            }
-            if (dialogStillOpen && pollAttempt < 12) {
                 scheduleWaitDialogClosed(expectedEpoch, pollAttempt + 1);
                 return;
             }
-            MainActivity.notifyUssdClosed();
+            // Wait 350ms after dialog disappearance so Android Telecom / RIL releases the USSD channel cleanly
+            pendingAction = () -> {
+                pendingAction = null;
+                if (!MainActivity.isLoopActive() || dialEpoch != expectedEpoch) {
+                    return;
+                }
+                MainActivity.notifyUssdClosed();
+            };
+            mainHandler.postDelayed(pendingAction, 350L);
         };
-        mainHandler.postDelayed(pendingAction, 20L);
+        mainHandler.postDelayed(pendingAction, 100L);
     }
 
     @Override
@@ -1016,10 +1155,6 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                     return true;
                 }
             }
-            String vid = node.getViewIdResourceName();
-            if ("android:id/button1".equals(vid)) {
-                return true;
-            }
         }
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
@@ -1143,7 +1278,7 @@ public class NuugeLoopService extends Service {
                 return;
             }
             MainActivity.keepWebViewAwake();
-            handler.postDelayed(this, 1500L);
+            handler.postDelayed(this, 4000L);
         }
     };
 
@@ -1169,7 +1304,7 @@ public class NuugeLoopService extends Service {
         if (!heartbeatRunning && MainActivity.isLoopActive()) {
             heartbeatRunning = true;
             handler.removeCallbacks(heartbeatRunnable);
-            handler.postDelayed(heartbeatRunnable, 1500L);
+            handler.postDelayed(heartbeatRunnable, 4000L);
         }
         return START_STICKY;
     }
@@ -1331,6 +1466,8 @@ public class MainActivity extends BridgeActivity {
     private static volatile int sessionBuys = 0;
     private static volatile boolean dialBusy = false;
     private static volatile long dialStartedAtMs = 0L;
+    private static volatile long lastUssdClosedAtMs = 0L;
+    private static final long MIN_INTER_DIAL_COOLDOWN_MS = 400L;
     private static PowerManager.WakeLock screenWakeLock = null;
 
     @Override
@@ -1480,7 +1617,11 @@ public class MainActivity extends BridgeActivity {
     }
 
     public static boolean isDialBusy() {
-        return dialBusy && (System.currentTimeMillis() - dialStartedAtMs) < 30000L;
+        if (dialBusy && (System.currentTimeMillis() - dialStartedAtMs) < 40000L) {
+            return true;
+        }
+        return lastUssdClosedAtMs > 0L
+            && (System.currentTimeMillis() - lastUssdClosedAtMs) < MIN_INTER_DIAL_COOLDOWN_MS;
     }
 
     public static String getActivePin() {
@@ -1529,7 +1670,7 @@ public class MainActivity extends BridgeActivity {
         String quoted = JSONObject.quote(rawText != null ? rawText : "");
         WebView wv = act.getBridge().getWebView();
         wv.post(() -> {
-            if (loopActive) {
+            if (loopActive && isTerminal) {
                 try {
                     wv.onResume();
                     wv.resumeTimers();
@@ -1546,10 +1687,13 @@ public class MainActivity extends BridgeActivity {
 
     public static void clearDialBusy() {
         dialBusy = false;
+        dialStartedAtMs = 0L;
     }
 
     public static void notifyUssdClosed() {
         dialBusy = false;
+        dialStartedAtMs = 0L;
+        lastUssdClosedAtMs = System.currentTimeMillis();
         MainActivity act = activeRef.get();
         if (act == null || act.getBridge() == null || act.getBridge().getWebView() == null) return;
         WebView wv = act.getBridge().getWebView();
@@ -1858,13 +2002,18 @@ public class MainActivity extends BridgeActivity {
             return isDialBusy();
         }
 
+        @JavascriptInterface
+        public void clearUssdBusy() {
+            clearDialBusy();
+        }
+
         @SuppressLint("MissingPermission")
         @JavascriptInterface
         public boolean dialUssd(String ussdCode, int subId) {
             if (ussdCode == null || ussdCode.trim().isEmpty()) return false;
-            // Never start a new call if the previous USSD session has not finished
+            // Never start a new call if the previous USSD session or cooldown has not finished
             if (isDialBusy()) {
-                return true;
+                return false;
             }
             dialBusy = true;
             dialStartedAtMs = System.currentTimeMillis();
@@ -1907,6 +2056,8 @@ public class MainActivity extends BridgeActivity {
                 startActivity(dialIntent);
                 return true;
             } catch (Exception ignored) {
+                dialBusy = false;
+                dialStartedAtMs = 0L;
                 return false;
             }
         }

@@ -14,6 +14,7 @@ export interface NuugeAndroidNativeBridge {
   showNotification?: (title: string, body: string) => void;
   dialUssd?: (ussdCode: string, subId: number) => boolean;
   isUssdBusy?: () => boolean;
+  clearUssdBusy?: () => void;
   getSimsJson?: () => string;
   getDeviceId?: () => string;
   getDeviceName?: () => string;
@@ -247,6 +248,14 @@ export function updateNativeAndroidSessionBuys(buys: number): void {
   }
 }
 
+export function clearNativeUssdBusy(): void {
+  try {
+    window.NuugeAndroid?.clearUssdBusy?.();
+  } catch {
+    // Ignore when native bridge is absent
+  }
+}
+
 export function readNativeAndroidSims(): SimCard[] | null {
   try {
     const raw = window.NuugeAndroid?.getSimsJson?.();
@@ -274,10 +283,14 @@ export function readNativeAndroidDeviceInfo(): {
   }
 }
 
-export function launchRealAndroidDial(ussdCode: string, subId: number): 'native' | 'tel' {
+export function launchRealAndroidDial(ussdCode: string, subId: number): 'native' | 'busy' | 'tel' {
   if (typeof window !== 'undefined' && window.NuugeAndroid?.dialUssd) {
-    const ok = window.NuugeAndroid.dialUssd(ussdCode, subId);
-    if (ok) return 'native';
+    try {
+      const ok = window.NuugeAndroid.dialUssd(ussdCode, subId);
+      return ok ? 'native' : 'busy';
+    } catch {
+      return 'busy';
+    }
   }
   const encoded = ussdCode.replace(/#/g, '%23');
   const link = document.createElement('a');

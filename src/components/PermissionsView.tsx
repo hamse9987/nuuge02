@@ -41,7 +41,7 @@ const ITEMS: Array<{
   },
 ];
 
-export const PermissionsView: React.FC<PermissionsViewProps> = ({
+export const PermissionsView: React.FC<PermissionsViewProps> = React.memo(({
   permissions,
   onSetPermission,
   onSyncAll,
@@ -191,4 +191,4 @@ export const PermissionsView: React.FC<PermissionsViewProps> = ({
       </div>
     </div>
   );
-};
+});

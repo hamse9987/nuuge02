@@ -52,6 +52,8 @@ const permissions = [
   'android.permission.READ_PHONE_NUMBERS',
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.WAKE_LOCK',
+  'android.permission.FOREGROUND_SERVICE',
+  'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
 ];
 
 for (const perm of permissions) {
@@ -95,6 +97,16 @@ if (!manifest.includes('NuugeUssdAccessibilityService')) {
         </service>
 `;
   manifest = manifest.replace('</application>', `${serviceBlock}    </application>`);
+}
+
+if (!manifest.includes('NuugeLoopService')) {
+  const loopServiceBlock = `
+        <service
+            android:name=".NuugeLoopService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+`;
+  manifest = manifest.replace('</application>', `${loopServiceBlock}    </application>`);
 }
 
 fs.writeFileSync(MANIFEST_PATH, manifest, 'utf8');
@@ -277,19 +289,55 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         }
     }
 
+    private static boolean isKeyguardNode(AccessibilityNodeInfo node, String pkg, int depth) {
+        if (node == null || depth > 5) return false;
+        if (pkg != null && pkg.contains("keyguard")) return true;
+        String vid = node.getViewIdResourceName();
+        if (vid != null) {
+            String v = vid.toLowerCase(Locale.ROOT);
+            if (v.contains("keyguard")
+                || v.contains("bouncer")
+                || v.contains("lockscreen")
+                || v.contains("lock_icon")
+                || v.contains("emergency_call")
+                || v.contains("notification_stack")
+                || v.contains("qs_container")
+                || v.contains("status_bar_container")) {
+                return true;
+            }
+        }
+        if (pkg == null || !pkg.contains("systemui")) {
+            return false;
+        }
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) {
+                boolean isKg = isKeyguardNode(child, pkg, depth + 1);
+                child.recycle();
+                if (isKg) return true;
+            }
+        }
+        return false;
+    }
+
     private AccessibilityNodeInfo findBestUssdRoot(String eventPkg) {
         AccessibilityNodeInfo active = getRootInActiveWindow();
+        boolean activeIsKeyguard = false;
         if (active != null) {
             CharSequence p = active.getPackageName();
             String activePkg = p != null ? p.toString().toLowerCase(Locale.ROOT) : eventPkg;
-            if (!activePkg.contains("${APP_ID}")) {
+            activeIsKeyguard = isKeyguardNode(active, activePkg, 0);
+            if (!activePkg.contains("${APP_ID}")
+                && !activePkg.contains("inputmethod")
+                && !activePkg.contains("keyboard")
+                && !activeIsKeyguard) {
                 List<String> texts = new ArrayList<>();
                 collectTexts(active, texts);
                 String lower = String.join(" ", texts).toLowerCase(Locale.ROOT);
-                if (looksLikeEdahabOrUssd(isTelecomPkg(activePkg), lower)
-                    || hasEditText(active)
-                    || hasOkButton(active)
-                    || hasProgressWidget(active)) {
+                boolean telecom = isTelecomPkg(activePkg);
+                if (looksLikeEdahabOrUssd(telecom, lower)
+                    || (telecom && !activePkg.contains("systemui")
+                        && (hasEditText(active) || hasOkButton(active) || hasProgressWidget(active)))) {
                     return active;
                 }
             }
@@ -306,15 +354,20 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                         if (root == null) continue;
                         CharSequence p = root.getPackageName();
                         String winPkg = p != null ? p.toString().toLowerCase(Locale.ROOT) : "";
-                        if (winPkg.contains("${APP_ID}") || winPkg.contains("inputmethod") || winPkg.contains("keyboard")) {
+                        if (winPkg.contains("${APP_ID}")
+                            || winPkg.contains("inputmethod")
+                            || winPkg.contains("keyboard")
+                            || isKeyguardNode(root, winPkg, 0)) {
                             root.recycle();
                             continue;
                         }
                         List<String> texts = new ArrayList<>();
                         collectTexts(root, texts);
                         String lower = String.join(" ", texts).toLowerCase(Locale.ROOT);
-                        if (looksLikeEdahabOrUssd(isTelecomPkg(winPkg), lower)
-                            || (MainActivity.isDialBusy() && (hasEditText(root) || hasOkButton(root) || hasProgressWidget(root)))) {
+                        boolean telecom = isTelecomPkg(winPkg);
+                        if (looksLikeEdahabOrUssd(telecom, lower)
+                            || (MainActivity.isDialBusy() && telecom && !winPkg.contains("systemui")
+                                && (hasEditText(root) || hasOkButton(root) || hasProgressWidget(root)))) {
                             if (active != null) active.recycle();
                             return root;
                         }
@@ -324,6 +377,10 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             } catch (Exception ignored) {
                 // Fall through to active root
             }
+        }
+        if (activeIsKeyguard && active != null) {
+            active.recycle();
+            return null;
         }
         return active;
     }
@@ -346,8 +403,8 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         try {
             CharSequence rootPkgCs = root.getPackageName();
             String pkg = rootPkgCs != null ? rootPkgCs.toString().toLowerCase(Locale.ROOT) : eventPkg;
-            // Ignore our own Nuuge window
-            if (pkg.contains("${APP_ID}")) {
+            // Ignore our own Nuuge window or SystemUI lockscreen keyguard
+            if (pkg.contains("${APP_ID}") || isKeyguardNode(root, pkg, 0)) {
                 return;
             }
 
@@ -365,7 +422,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             boolean hasOkActionButton = hasOkButton(root);
 
             if (!looksLikeEdahabOrUssd(telecomPkg, lower)
-                && !(MainActivity.isDialBusy() && telecomPkg && (hasEditableField || hasOkActionButton || hasProgressBar))) {
+                && !(MainActivity.isDialBusy() && telecomPkg && !pkg.contains("systemui") && (hasEditableField || hasOkActionButton || hasProgressBar))) {
                 return;
             }
 
@@ -423,6 +480,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 if (pin == null || pin.isEmpty()) {
                     return;
                 }
+                MainActivity.wakeScreenBrieflyForUssd();
                 if (!joined.equals(lastText) || (now - lastHandledAt) >= 400L) {
                     lastText = joined;
                     lastHandledAt = now;
@@ -954,6 +1012,182 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
 `;
 fs.writeFileSync(path.join(JAVA_DIR, 'NuugeUssdAccessibilityService.java'), accessibilityServiceJava, 'utf8');
 
+/* 4b. Write NuugeLoopService.java foreground service to keep CPU + WebView alive when phone is locked */
+const loopServiceJava = `package ${APP_ID};
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.os.PowerManager;
+
+public class NuugeLoopService extends Service {
+    public static final String ACTION_START = "${APP_ID}.action.START_LOOP";
+    public static final String ACTION_UPDATE = "${APP_ID}.action.UPDATE_LOOP";
+    public static final String ACTION_STOP = "${APP_ID}.action.STOP_LOOP";
+
+    private static final String CHANNEL_ID = "nuuge_running_loop";
+    private static final int NOTIF_ID = 4091;
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private PowerManager.WakeLock cpuWakeLock = null;
+    private boolean heartbeatRunning = false;
+
+    private final Runnable heartbeatRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!MainActivity.isLoopActive()) {
+                heartbeatRunning = false;
+                stopSelfSafe();
+                return;
+            }
+            MainActivity.keepWebViewAwake();
+            handler.postDelayed(this, 1500L);
+        }
+    };
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        acquireCpuWakeLock();
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        String action = intent != null ? intent.getAction() : null;
+        if (ACTION_STOP.equals(action)) {
+            if (MainActivity.isLoopActive()) {
+                MainActivity.stopFromNativeOverlay();
+            }
+            stopSelfSafe();
+            return START_NOT_STICKY;
+        }
+        acquireCpuWakeLock();
+        Notification notif = buildNotification(MainActivity.getSessionBuys());
+        startForegroundCompat(notif);
+        if (!heartbeatRunning && MainActivity.isLoopActive()) {
+            heartbeatRunning = true;
+            handler.removeCallbacks(heartbeatRunnable);
+            handler.postDelayed(heartbeatRunnable, 1500L);
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        heartbeatRunning = false;
+        handler.removeCallbacks(heartbeatRunnable);
+        releaseCpuWakeLock();
+        super.onDestroy();
+    }
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    private void stopSelfSafe() {
+        heartbeatRunning = false;
+        handler.removeCallbacks(heartbeatRunnable);
+        releaseCpuWakeLock();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } else {
+            @SuppressWarnings("deprecation")
+            boolean dummy = true;
+            if (dummy) stopForeground(true);
+        }
+        stopSelf();
+    }
+
+    private void acquireCpuWakeLock() {
+        try {
+            if (cpuWakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    cpuWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Nuuge:LoopCpuWakeLock");
+                    cpuWakeLock.setReferenceCounted(false);
+                }
+            }
+            if (cpuWakeLock != null && !cpuWakeLock.isHeld()) {
+                cpuWakeLock.acquire();
+            }
+        } catch (Exception ignored) {
+            // Ignore wake lock errors
+        }
+    }
+
+    private void releaseCpuWakeLock() {
+        try {
+            if (cpuWakeLock != null && cpuWakeLock.isHeld()) {
+                cpuWakeLock.release();
+            }
+        } catch (Exception ignored) {
+            // Ignore wake lock release errors
+        }
+    }
+
+    private void startForegroundCompat(Notification notif) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        } else {
+            startForeground(NOTIF_ID, notif);
+        }
+    }
+
+    private Notification buildNotification(int buysCount) {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel ch = new NotificationChannel(
+                CHANNEL_ID,
+                "Nuuge Background Loop",
+                NotificationManager.IMPORTANCE_LOW
+            );
+            ch.setShowBadge(false);
+            ch.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+            nm.createNotificationChannel(ch);
+        }
+
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
+            | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
+
+        Intent openIntent = new Intent(this, MainActivity.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+        PendingIntent openPi = PendingIntent.getActivity(this, 1, openIntent, piFlags);
+
+        Intent stopIntent = new Intent(this, NuugeLoopService.class);
+        stopIntent.setAction(ACTION_STOP);
+        PendingIntent stopPi = PendingIntent.getService(this, 2, stopIntent, piFlags);
+
+        String bodyText = "Shaqada USSD way socotaa (xitaa marka mobile-ku lock yahay) · Buys: " + Math.max(0, buysCount);
+        Notification.Builder builder = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            ? new Notification.Builder(this, CHANNEL_ID)
+            : new Notification.Builder(this);
+        builder.setSmallIcon(getApplicationInfo().icon)
+            .setContentTitle("Nuuge · Active")
+            .setContentText(bodyText)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openPi)
+            .addAction(new Notification.Action.Builder(getApplicationInfo().icon, "STOP", stopPi).build());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            builder.setCategory(Notification.CATEGORY_SERVICE);
+            builder.setVisibility(Notification.VISIBILITY_PUBLIC);
+        }
+        return builder.build();
+    }
+}
+`;
+fs.writeFileSync(path.join(JAVA_DIR, 'NuugeLoopService.java'), loopServiceJava, 'utf8');
+
 /* 5. Write MainActivity.java with NuugeAndroid native bridge */
 const mainActivityJava = `package ${APP_ID};
 
@@ -968,6 +1202,7 @@ import android.content.pm.PackageManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.telecom.PhoneAccount;
 import android.telecom.PhoneAccountHandle;
@@ -1003,6 +1238,7 @@ public class MainActivity extends BridgeActivity {
     private static volatile int sessionBuys = 0;
     private static volatile boolean dialBusy = false;
     private static volatile long dialStartedAtMs = 0L;
+    private static PowerManager.WakeLock screenWakeLock = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -1021,14 +1257,34 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onPause() {
+        super.onPause();
+        if (loopActive) {
+            keepWebViewAwakeInternal(this);
+        }
+    }
+
+    @Override
+    public void onStop() {
+        super.onStop();
+        if (loopActive) {
+            keepWebViewAwakeInternal(this);
+        }
+    }
+
+    @Override
     public void onDestroy() {
-        activePin = "";
-        loopActive = false;
-        sessionBuys = 0;
-        dialBusy = false;
-        dialStartedAtMs = 0L;
-        NuugeUssdAccessibilityService.resetLastHandled();
-        NuugeUssdAccessibilityService.syncLoopState(false, 0);
+        if (!isChangingConfigurations()) {
+            activePin = "";
+            loopActive = false;
+            sessionBuys = 0;
+            dialBusy = false;
+            dialStartedAtMs = 0L;
+            releaseScreenWakeLock();
+            controlLoopService(this, NuugeLoopService.ACTION_STOP);
+            NuugeUssdAccessibilityService.resetLastHandled();
+            NuugeUssdAccessibilityService.syncLoopState(false, 0);
+        }
         super.onDestroy();
     }
 
@@ -1063,6 +1319,69 @@ public class MainActivity extends BridgeActivity {
         });
     }
 
+    private static void keepWebViewAwakeInternal(MainActivity act) {
+        if (act == null || act.getBridge() == null || act.getBridge().getWebView() == null) return;
+        WebView wv = act.getBridge().getWebView();
+        wv.post(() -> {
+            try {
+                wv.onResume();
+                wv.resumeTimers();
+            } catch (Exception ignored) {
+                // Ignore WebView resume errors
+            }
+        });
+    }
+
+    public static void keepWebViewAwake() {
+        if (!loopActive) return;
+        keepWebViewAwakeInternal(activeRef.get());
+    }
+
+    public static void wakeScreenBrieflyForUssd() {
+        try {
+            MainActivity act = activeRef.get();
+            if (act == null) return;
+            PowerManager pm = (PowerManager) act.getSystemService(Context.POWER_SERVICE);
+            if (pm == null || pm.isInteractive()) return;
+            if (screenWakeLock == null) {
+                @SuppressWarnings("deprecation")
+                int flags = PowerManager.SCREEN_DIM_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP;
+                screenWakeLock = pm.newWakeLock(flags, "Nuuge:UssdScreenWake");
+                screenWakeLock.setReferenceCounted(false);
+            }
+            screenWakeLock.acquire(10000L);
+        } catch (Exception ignored) {
+            // Ignore wake lock errors
+        }
+    }
+
+    private static void releaseScreenWakeLock() {
+        try {
+            if (screenWakeLock != null && screenWakeLock.isHeld()) {
+                screenWakeLock.release();
+            }
+        } catch (Exception ignored) {
+            // Ignore wake lock release errors
+        }
+    }
+
+    private static void controlLoopService(Context ctx, String action) {
+        if (ctx == null) return;
+        try {
+            Intent svc = new Intent(ctx, NuugeLoopService.class);
+            svc.setAction(action);
+            if (NuugeLoopService.ACTION_STOP.equals(action)) {
+                ctx.stopService(svc);
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                ctx.startForegroundService(svc);
+            } else {
+                ctx.startService(svc);
+            }
+        } catch (Exception ignored) {
+            // Ignore foreground service restrictions if any
+        }
+    }
+
     public static boolean isLoopActive() {
         return loopActive;
     }
@@ -1085,11 +1404,14 @@ public class MainActivity extends BridgeActivity {
         sessionBuys = 0;
         dialBusy = false;
         dialStartedAtMs = 0L;
+        releaseScreenWakeLock();
         NuugeUssdAccessibilityService.resetLastHandled();
         NuugeUssdAccessibilityService.syncLoopState(false, 0);
         MainActivity act = activeRef.get();
         if (act == null) return;
+        controlLoopService(act, NuugeLoopService.ACTION_STOP);
         if (act.getBridge() != null && act.getBridge().getWebView() != null) {
+            keepWebViewAwakeInternal(act);
             WebView wv = act.getBridge().getWebView();
             wv.post(() -> wv.evaluateJavascript(
                 "if (window.__nuugeStopFromNative) window.__nuugeStopFromNative();",
@@ -1097,9 +1419,12 @@ public class MainActivity extends BridgeActivity {
             ));
         }
         try {
-            Intent intent = new Intent(act, MainActivity.class);
-            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-            act.startActivity(intent);
+            PowerManager pm = (PowerManager) act.getSystemService(Context.POWER_SERVICE);
+            if (pm != null && pm.isInteractive()) {
+                Intent intent = new Intent(act, MainActivity.class);
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                act.startActivity(intent);
+            }
         } catch (Exception ignored) {
             // Ignore foreground bring error
         }
@@ -1110,10 +1435,20 @@ public class MainActivity extends BridgeActivity {
         if (act == null || act.getBridge() == null || act.getBridge().getWebView() == null) return;
         String quoted = JSONObject.quote(rawText != null ? rawText : "");
         WebView wv = act.getBridge().getWebView();
-        wv.post(() -> wv.evaluateJavascript(
-            "if (window.__nuugeOnUssdPopup) window.__nuugeOnUssdPopup(" + quoted + ", " + isTerminal + ");",
-            null
-        ));
+        wv.post(() -> {
+            if (loopActive) {
+                try {
+                    wv.onResume();
+                    wv.resumeTimers();
+                } catch (Exception ignored) {
+                    // Ignore WebView resume errors
+                }
+            }
+            wv.evaluateJavascript(
+                "if (window.__nuugeOnUssdPopup) window.__nuugeOnUssdPopup(" + quoted + ", " + isTerminal + ");",
+                null
+            );
+        });
     }
 
     public static void clearDialBusy() {
@@ -1125,10 +1460,20 @@ public class MainActivity extends BridgeActivity {
         MainActivity act = activeRef.get();
         if (act == null || act.getBridge() == null || act.getBridge().getWebView() == null) return;
         WebView wv = act.getBridge().getWebView();
-        wv.post(() -> wv.evaluateJavascript(
-            "if (window.__nuugeOnUssdClosed) window.__nuugeOnUssdClosed();",
-            null
-        ));
+        wv.post(() -> {
+            if (loopActive) {
+                try {
+                    wv.onResume();
+                    wv.resumeTimers();
+                } catch (Exception ignored) {
+                    // Ignore WebView resume errors
+                }
+            }
+            wv.evaluateJavascript(
+                "if (window.__nuugeOnUssdClosed) window.__nuugeOnUssdClosed();",
+                null
+            );
+        });
     }
 
     private boolean checkPerm(String perm) {
@@ -1235,6 +1580,8 @@ public class MainActivity extends BridgeActivity {
                 sessionBuys = 0;
                 dialBusy = false;
                 dialStartedAtMs = 0L;
+                releaseScreenWakeLock();
+                controlLoopService(MainActivity.this, NuugeLoopService.ACTION_STOP);
                 NuugeUssdAccessibilityService.resetLastHandled();
                 NuugeUssdAccessibilityService.syncLoopState(false, 0);
             } else {
@@ -1242,6 +1589,7 @@ public class MainActivity extends BridgeActivity {
                 loopActive = true;
                 dialBusy = false;
                 hideSoftKeyboard();
+                controlLoopService(MainActivity.this, NuugeLoopService.ACTION_START);
                 NuugeUssdAccessibilityService.syncLoopState(true, sessionBuys);
             }
         }
@@ -1250,6 +1598,7 @@ public class MainActivity extends BridgeActivity {
         public void updateSessionBuys(int buys) {
             sessionBuys = Math.max(0, buys);
             if (loopActive) {
+                controlLoopService(MainActivity.this, NuugeLoopService.ACTION_UPDATE);
                 NuugeUssdAccessibilityService.syncLoopState(true, sessionBuys);
             }
         }
@@ -1376,6 +1725,7 @@ public class MainActivity extends BridgeActivity {
             }
             dialBusy = true;
             dialStartedAtMs = System.currentTimeMillis();
+            wakeScreenBrieflyForUssd();
             hideSoftKeyboard();
             NuugeUssdAccessibilityService.resetLastHandled();
             NuugeUssdAccessibilityService.syncLoopState(true, sessionBuys);

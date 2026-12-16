@@ -804,7 +804,8 @@ export default function App() {
     waitingDialogCloseRef.current = false;
 
     const expectedDialId = plan.dialId;
-    if (plan.delayMs <= 0) {
+    const isHiddenLocked = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    if (plan.delayMs <= 0 || isHiddenLocked) {
       dialInFlightRef.current = false;
       dialExchangerAt(plan.exchangerIdx, plan.sim, plan.triesSoFar, plan.statusNote);
       return;

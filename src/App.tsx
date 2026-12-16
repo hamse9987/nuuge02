@@ -23,6 +23,7 @@ import {
   Smartphone,
   PhoneCall,
   Send,
+  Download,
 } from 'lucide-react';
 import { NuugeLogo } from './components/NuugeLogo';
 import { MatrixMeter } from './components/MatrixMeter';
@@ -41,6 +42,7 @@ import { AdminPortal } from './components/AdminPortal';
 import { useBatterySaver } from './hooks/useBatterySaver';
 import {
   apiUserVerifyMe,
+  DEFAULT_APK_URL,
   loadOfflineSession,
   saveOfflineSession,
   setCustomApiBase,
@@ -871,12 +873,12 @@ export default function App() {
       proceedToScheduledDial();
       return;
     }
-    // Tight fallback if OEM Accessibility doesn't emit close timing quickly
+    // Fallback if OEM Accessibility doesn't emit close timing quickly
     closeFallbackTimerRef.current = window.setTimeout(() => {
       closeFallbackTimerRef.current = null;
       if (activeDialIdRef.current !== expectedDialId) return;
       proceedToScheduledDial();
-    }, 450);
+    }, 750);
   };
 
   const processRealUssdResponse = (
@@ -1096,11 +1098,11 @@ export default function App() {
     if (kind === PopupKind.WRONG_PIN || isWrongPinError(trimmedText)) {
       setRawUssdResponse('');
       const wrongPinMsg =
-        'PIN-ku ma saxna — shaqadii waa la joojiyay, OK-na lama taaban. Fadlan sax eDahab PIN-kaaga.';
+        'PIN-ku ma saxna ama ma jiro — shaqadii waa la joojiyay, OK-na lama taaban. Fadlan sax eDahab PIN-kaaga.';
       appendLog(
         'ussd',
         'error',
-        `PIN-ku ma saxna (${prettyNumber(num)}). Shaqadii waa la joojiyay iyada oo aan OK la taaban.`,
+        `PIN-ku ma saxna ama ma jiro (${prettyNumber(num)}). Shaqadii waa la joojiyay iyada oo aan OK la taaban.`,
       );
       stopLoop(wrongPinMsg, true);
       void sendRealAndroidNotification('Nuuge · PIN-ku ma saxna', wrongPinMsg);
@@ -1621,6 +1623,25 @@ export default function App() {
 
       {/* Unified User Single Window */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 pt-6 sm:pt-8 space-y-10">
+        {!hasNativeAndroidBridge() && (
+          <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 rounded-2xl bg-[var(--accent-tint)] text-[var(--accent-tint-fg)]">
+            <div className="flex items-center gap-3 text-sm font-medium min-w-0">
+              <Smartphone className="w-5 h-5 shrink-0" />
+              <span>
+                Email-kaagu waa active — soo deji <strong>Nuuge Android APK</strong> si uu taleefankaaga uga shaqeeyo.
+              </span>
+            </div>
+            <a
+              href={DEFAULT_APK_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-bold rounded-lg bg-[var(--accent-primary)] text-white whitespace-nowrap shrink-0 hover:bg-[var(--accent-hover)]"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download APK
+            </a>
+          </div>
+        )}
         {missingPermissionsCount > 0 && (
           <div className="flex items-center justify-between gap-4 px-5 py-3.5 rounded-2xl bg-[var(--danger-tint)] text-[var(--danger)]">
             <div className="flex items-center gap-3 text-sm font-medium">

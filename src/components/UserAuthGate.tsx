@@ -16,6 +16,7 @@ import {
   CheckCircle2,
   Copy,
   Check,
+  Download,
 } from 'lucide-react';
 import { NuugeLogo } from './NuugeLogo';
 import {
@@ -24,11 +25,13 @@ import {
   apiUserLogin,
   apiUserRegister,
   apiUserVerifyMe,
+  DEFAULT_APK_URL,
   encodeCustomerRequestCode,
   SupportContact,
   UserActivation,
   UserProfile,
 } from '../engine/offlineApi';
+import { hasNativeAndroidBridge } from '../hooks/useAndroidBridge';
 
 export type { UserActivation, UserProfile };
 
@@ -89,8 +92,14 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
   const [regSyncedToServer, setRegSyncedToServer] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(activationNotice ?? null);
-  const [support, setSupport] = useState<SupportContact>({ whatsapp: '', email: '', apkUrl: '' });
+  const [support, setSupport] = useState<SupportContact>({
+    whatsapp: '',
+    email: '',
+    apkUrl: DEFAULT_APK_URL,
+  });
 
+  const isNativeApk = hasNativeAndroidBridge();
+  const apkDownloadUrl = support.apkUrl || DEFAULT_APK_URL;
   const isIOSDevice =
     typeof navigator !== 'undefined' &&
     (/iphone|ipad|ipod/i.test(navigator.userAgent) ||
@@ -486,6 +495,28 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
                 </>
               )}
             </div>
+
+            {!isNativeApk && (
+              <div className="bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-2xl p-4 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-bold text-[var(--text-primary)]">
+                    Nuuge Android APK
+                  </div>
+                  <div className="text-[11px] text-[var(--text-muted)] leading-snug mt-0.5">
+                    Markaad isdiiwaangeliso soo deji app-ka Android si aad u isticmaasho.
+                  </div>
+                </div>
+                <a
+                  href={apkDownloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--accent-tint)] text-[var(--accent-tint-fg)] text-xs font-bold whitespace-nowrap shrink-0 hover:opacity-90"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download APK
+                </a>
+              </div>
+            )}
           </div>
         ) : (
           <div className="space-y-6">
@@ -539,6 +570,26 @@ export const UserAuthGate: React.FC<UserAuthGateProps> = ({
                 {busy ? 'Activating...' : 'Activate'}
               </button>
             </form>
+
+            {!isNativeApk && (
+              <div className="bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-2xl p-4 space-y-2.5">
+                <div className="text-xs font-bold text-[var(--text-primary)]">
+                  Ku rakib Nuuge Android APK
+                </div>
+                <p className="text-xs text-[var(--text-muted)] leading-relaxed">
+                  Soo deji app-ka Android hoose, ku shub taleefankaaga, ka dibna ku gal isla Email-kaaga (<strong>{userProfile?.email}</strong>) iyo Password-kaaga.
+                </p>
+                <a
+                  href={apkDownloadUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-[var(--accent-tint)] text-[var(--accent-tint-fg)] text-xs font-bold hover:opacity-90 transition-colors"
+                >
+                  <Download className="w-4 h-4 shrink-0" />
+                  Download Nuuge Android APK
+                </a>
+              </div>
+            )}
 
             <div className="text-center text-sm text-[var(--text-muted)]">
               Need a key?{' '}

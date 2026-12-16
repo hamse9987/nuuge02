@@ -145,10 +145,12 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
     private static long lastHandledAt = 0L;
     private static boolean pinTypedForCurrentDial = false;
     private static boolean pinRetryInFlight = false;
+    private static int pinReentryCountForCurrentDial = 0;
     private static boolean finalPopupHandledForCurrentDial = false;
 
     private Button stopOverlayButton = null;
     private boolean overlayAttached = false;
+    private boolean keyboardHiddenApplied = false;
 
     private static void cancelPendingAction() {
         if (pendingAction != null) {
@@ -165,6 +167,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         lastHandledAt = 0L;
         pinTypedForCurrentDial = false;
         pinRetryInFlight = false;
+        pinReentryCountForCurrentDial = 0;
         finalPopupHandledForCurrentDial = false;
     }
 
@@ -185,6 +188,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         serviceRef = new WeakReference<>(this);
+        keyboardHiddenApplied = false;
         if (MainActivity.isLoopActive()) {
             setKeyboardHidden(true);
             showOrUpdateOverlay(MainActivity.getSessionBuys());
@@ -210,11 +214,15 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
     }
 
     private void setKeyboardHidden(boolean hidden) {
+        if (keyboardHiddenApplied == hidden) {
+            return;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             try {
                 getSoftKeyboardController().setShowMode(
                     hidden ? AccessibilityService.SHOW_MODE_HIDDEN : AccessibilityService.SHOW_MODE_AUTO
                 );
+                keyboardHiddenApplied = hidden;
             } catch (Exception ignored) {
                 // Ignore if device restricts soft keyboard mode
             }
@@ -467,6 +475,22 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             final long expectedEpoch = dialEpoch;
 
             if (isWrongPin) {
+                boolean asksToReenter = hasEditableField
+                    && (lower.contains("dib u gali") || lower.contains("dib ugali") || lower.contains("re-enter") || lower.contains("reenter"));
+                if (asksToReenter && pinReentryCountForCurrentDial < 1) {
+                    String pin = MainActivity.getActivePin();
+                    if (pin != null && !pin.isEmpty()) {
+                        pinReentryCountForCurrentDial += 1;
+                        pinTypedForCurrentDial = false;
+                        pinRetryInFlight = false;
+                        cancelPendingAction();
+                        lastText = joined;
+                        lastHandledAt = now;
+                        MainActivity.deliverUssdPopup(joined, false);
+                        attemptEnterPinNow(root, expectedEpoch, 0);
+                        return;
+                    }
+                }
                 finalPopupHandledForCurrentDial = true;
                 cancelPendingAction();
                 MainActivity.clearDialBusy();
@@ -515,6 +539,47 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         }
     }
 
+    private static boolean isNodeShowingHint(AccessibilityNodeInfo node) {
+        if (node == null) return false;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return node.isShowingHintText();
+        }
+        return false;
+    }
+
+    private static boolean isEditReadyForPinSend(AccessibilityNodeInfo editNode, String curPin) {
+        if (editNode == null || curPin == null || curPin.isEmpty()) return false;
+        editNode.refresh();
+        if (isNodeShowingHint(editNode)) return false;
+        CharSequence cs = editNode.getText();
+        if (cs == null) return false;
+        String txt = cs.toString().trim();
+        if (txt.isEmpty()) return false;
+        // Password fields mask characters as dots/asterisks of equal length; non-password fields show exact digits
+        boolean looksMasked = txt.contains("\u2022") || txt.contains("*");
+        if (looksMasked) {
+            return txt.length() == curPin.length();
+        }
+        return curPin.equals(txt);
+    }
+
+    private static boolean writePinIntoEditNode(AccessibilityNodeInfo editNode, String curPin) {
+        if (editNode == null || curPin == null || curPin.isEmpty()) return false;
+        editNode.refresh();
+        if (!editNode.isFocused()) {
+            editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+        }
+        Bundle args = new Bundle();
+        args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, curPin);
+        boolean ok = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+        if (!ok) {
+            editNode.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+            editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
+            ok = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+        }
+        return ok;
+    }
+
     private void attemptEnterPinNow(AccessibilityNodeInfo immediateRoot, final long expectedEpoch, final int attempt) {
         if (!MainActivity.isLoopActive() || dialEpoch != expectedEpoch || finalPopupHandledForCurrentDial || pinTypedForCurrentDial) {
             pinRetryInFlight = false;
@@ -526,7 +591,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
         if (activeRoot == null) {
             if (attempt < 30) {
                 pinRetryInFlight = true;
-                scheduleEnterPinRetry(expectedEpoch, attempt + 1, 15L);
+                scheduleEnterPinRetry(expectedEpoch, attempt + 1, 20L);
             } else {
                 pinRetryInFlight = false;
             }
@@ -536,7 +601,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             List<String> freshTexts = new ArrayList<>();
             collectTexts(activeRoot, freshTexts);
             String freshLower = String.join(" ", freshTexts).toLowerCase(Locale.ROOT);
-            if (freshLower.contains("ka sarrifatay") || isWrongPinPopup(freshLower)) {
+            if (freshLower.contains("ka sarrifatay")) {
                 pinRetryInFlight = false;
                 return;
             }
@@ -550,7 +615,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             if (editNode == null) {
                 if (attempt < 30) {
                     pinRetryInFlight = true;
-                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 15L);
+                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 20L);
                 } else {
                     pinRetryInFlight = false;
                 }
@@ -558,18 +623,10 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             }
             boolean okSet = false;
             try {
-                CharSequence existing = editNode.getText();
-                if (existing != null && curPin.equals(existing.toString().trim())) {
+                if (isEditReadyForPinSend(editNode, curPin)) {
                     okSet = true;
                 } else {
-                    Bundle args = new Bundle();
-                    args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, curPin);
-                    okSet = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-                    if (!okSet) {
-                        editNode.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                        editNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS);
-                        okSet = editNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
-                    }
+                    okSet = writePinIntoEditNode(editNode, curPin);
                 }
             } finally {
                 if (editNode != activeRoot) {
@@ -579,7 +636,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             if (!okSet) {
                 if (attempt < 30) {
                     pinRetryInFlight = true;
-                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 15L);
+                    scheduleEnterPinRetry(expectedEpoch, attempt + 1, 25L);
                 } else {
                     pinRetryInFlight = false;
                 }
@@ -587,7 +644,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             }
             pinTypedForCurrentDial = true;
             pinRetryInFlight = false;
-            scheduleClickSend(expectedEpoch, 0, 15L);
+            scheduleClickSend(expectedEpoch, 0, 45L);
         } finally {
             if (shouldRecycleRoot) {
                 activeRoot.recycle();
@@ -609,11 +666,10 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             if (!MainActivity.isLoopActive() || dialEpoch != expectedEpoch || finalPopupHandledForCurrentDial) {
                 return;
             }
-            setKeyboardHidden(true);
             AccessibilityNodeInfo sendRoot = findBestUssdRoot("");
             if (sendRoot == null) {
                 if (attempt < 15) {
-                    scheduleClickSend(expectedEpoch, attempt + 1, 20L);
+                    scheduleClickSend(expectedEpoch, attempt + 1, 30L);
                 }
                 return;
             }
@@ -621,23 +677,26 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 List<String> sendTexts = new ArrayList<>();
                 collectTexts(sendRoot, sendTexts);
                 String sendLower = String.join(" ", sendTexts).toLowerCase(Locale.ROOT);
-                if (sendLower.contains("ka sarrifatay") || isWrongPinPopup(sendLower)) {
+                if (sendLower.contains("ka sarrifatay")) {
                     return;
                 }
-                // Re-verify EditText didn't get cleared by OEM focus change before clicking Send
+                // Verify EditText genuinely holds exact PIN length BEFORE clicking Send (never submit empty/hint/half text)
                 String curPin = MainActivity.getActivePin();
                 if (curPin != null && !curPin.isEmpty()) {
                     AccessibilityNodeInfo checkEdit = findEditText(sendRoot);
                     if (checkEdit != null) {
+                        boolean ready = false;
                         try {
-                            CharSequence curTxt = checkEdit.getText();
-                            if (curTxt == null || curTxt.toString().trim().isEmpty()) {
-                                Bundle args = new Bundle();
-                                args.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, curPin);
-                                checkEdit.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args);
+                            ready = isEditReadyForPinSend(checkEdit, curPin);
+                            if (!ready) {
+                                writePinIntoEditNode(checkEdit, curPin);
                             }
                         } finally {
                             if (checkEdit != sendRoot) checkEdit.recycle();
+                        }
+                        if (!ready && attempt < 15) {
+                            scheduleClickSend(expectedEpoch, attempt + 1, 45L);
+                            return;
                         }
                     }
                 }
@@ -647,14 +706,14 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 }
                 if (!clicked) {
                     if (attempt < 15) {
-                        scheduleClickSend(expectedEpoch, attempt + 1, 20L);
+                        scheduleClickSend(expectedEpoch, attempt + 1, 30L);
                     } else {
                         // Allow recovery retry if Send button never became clickable
                         pinTypedForCurrentDial = false;
                     }
                     return;
                 }
-                // Self-healing safety watch: if OEM dropped submit & same PIN box is still open 650ms later, retry once
+                // Only recover if OEM truly dropped the submit & dialog stays frozen for 4.5s (never double-submit during normal GSM latency!)
                 schedulePinStuckRecovery(expectedEpoch);
             } finally {
                 sendRoot.recycle();
@@ -672,6 +731,9 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             AccessibilityNodeInfo checkRoot = findBestUssdRoot("");
             if (checkRoot == null) return;
             try {
+                if (hasProgressWidget(checkRoot)) {
+                    return;
+                }
                 List<String> texts = new ArrayList<>();
                 collectTexts(checkRoot, texts);
                 String lower = String.join(" ", texts).toLowerCase(Locale.ROOT);
@@ -687,7 +749,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                 checkRoot.recycle();
             }
         };
-        mainHandler.postDelayed(pendingAction, 650L);
+        mainHandler.postDelayed(pendingAction, 4500L);
     }
 
     private void attemptClickOkAndWaitClose(AccessibilityNodeInfo immediateRoot, final long expectedEpoch, final int attempt) {
@@ -745,7 +807,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
                     root.recycle();
                 }
             }
-            if (dialogStillOpen && pollAttempt < 5) {
+            if (dialogStillOpen && pollAttempt < 12) {
                 scheduleWaitDialogClosed(expectedEpoch, pollAttempt + 1);
                 return;
             }
@@ -780,7 +842,9 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             "pinku sax maaha", "pinku sax ma aha", "pinku anu sax ahyn", "pin aan sax ahayn",
             "lambarka sirta ahi waa khalad", "lambarka sirta ahi waa qalad",
             "lambarka sirta ah waa khalad", "lambarka sirta ah waa qalad",
-            "lambar sirta waa khalad", "lambar sirta waa qalad"
+            "lambar sirta waa khalad", "lambar sirta waa qalad",
+            "majiro pin", "ma jiro pin", "pin kan majiro", "pin-kan majiro",
+            "pinkan majiro", "pin ma jiro", "pin aan jirin"
         })) {
             return true;
         }
@@ -789,6 +853,7 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             || lower.contains("lambar sir") || lower.contains("lambarka sir") || lower.contains("furaha sir");
         if (!mentionsPin) return false;
         return containsAny(lower, new String[]{
+            "majiro", "ma jiro", "aan jirin",
             "khalad", "qalad", "ma saxna", "sax maaha", "sax ma aha",
             "aan sax", "sax ahayn", "sax ahyn", "wrong", "incorrect", "invalid", "error", "failed"
         });
@@ -837,6 +902,9 @@ public class NuugeUssdAccessibilityService extends AccessibilityService {
             || lower.contains("wrong pin")
             || lower.contains("incorrect pin")
             || lower.contains("invalid pin")
+            || lower.contains("majiro pin")
+            || lower.contains("ma jiro pin")
+            || lower.contains("dib u gali")
             || lower.contains("pin khalad")
             || lower.contains("pin qalad")
             || lower.contains("ma saxna")

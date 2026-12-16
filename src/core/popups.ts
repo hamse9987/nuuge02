@@ -127,6 +127,13 @@ const WRONG_PIN_PHRASES = [
   'lambarka sirta ah waa qalad',
   'lambar sirta waa khalad',
   'lambar sirta waa qalad',
+  'majiro pin',
+  'ma jiro pin',
+  'pin kan majiro',
+  'pin-kan majiro',
+  'pinkan majiro',
+  'pin ma jiro',
+  'pin aan jirin',
 ];
 
 export function normalizePopupText(text: string): string {
@@ -155,6 +162,9 @@ export function isWrongPinError(text: string): boolean {
     t.includes('furaha sir');
   if (!mentionsPin) return false;
   return (
+    t.includes('majiro') ||
+    t.includes('ma jiro') ||
+    t.includes('aan jirin') ||
     t.includes('khalad') ||
     t.includes('qalad') ||
     t.includes('ma saxna') ||

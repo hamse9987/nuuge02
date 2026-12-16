@@ -604,10 +604,14 @@ export async function apiGetSupportContact(): Promise<SupportContact> {
       '/api/support-contact',
     );
     if (res.ok && data?.supportContact) {
+      const rawApk = sanitizeApkUrl(data.supportContact.apkUrl);
       const clean: SupportContact = {
         whatsapp: String(data.supportContact.whatsapp || '').replace(/\D/g, ''),
         email: String(data.supportContact.email || '').trim(),
-        apkUrl: sanitizeApkUrl(data.supportContact.apkUrl),
+        apkUrl:
+          !rawApk || rawApk.includes('hamse9987/nuuge01/releases')
+            ? DEFAULT_APK_URL
+            : rawApk,
       };
       writeCachedSupport(clean);
       return clean;
@@ -2316,65 +2320,284 @@ export function encodeCustomerRequestCode(input: {
   return `NUUGE-REQ:${encodeUtf8Base64Url(JSON.stringify(payload))}`;
 }
 
-export function importOfflineCustomerRequest(rawText: string): {
+export interface ParsedCustomerRequest {
+  fullName: string;
+  email: string;
+  phone: string;
+  deviceId: string;
+  deviceName: string;
+  hasReqCode: boolean;
+}
+
+export function parseCustomerRequestText(rawText: string): {
+  ok: boolean;
+  error?: string;
+  data?: ParsedCustomerRequest;
+} {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Ku dheji xogta macmiilka (Magac, Email, Tel, Phone ama NUUGE-REQ:...).' };
+  }
+
+  let fullName = '';
+  let email = '';
+  let phone = '';
+  let deviceId = '';
+  let deviceName = '';
+  let hasReqCode = false;
+
+  const match = trimmed.match(/NUUGE-REQ:([A-Za-z0-9_-]+)/);
+  if (match) {
+    try {
+      const parsed = JSON.parse(decodeUtf8Base64Url(match[1])) as {
+        n?: string;
+        e?: string;
+        p?: string;
+        d?: string;
+        m?: string;
+      };
+      fullName = String(parsed.n || '').trim().slice(0, 80);
+      email = String(parsed.e || '').trim().toLowerCase().slice(0, 120);
+      phone = String(parsed.p || '').trim().slice(0, 32);
+      deviceId = String(parsed.d || '').trim().slice(0, 80);
+      deviceName = String(parsed.m || '').trim().slice(0, 80);
+      hasReqCode = true;
+    } catch {
+      // Fall through to labeled-line parsing
+    }
+  }
+
+  const lines = trimmed.split(/\r?\n/);
+  let telLineValue = '';
+  let phoneLineValue = '';
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('NUUGE-REQ:')) continue;
+    const colonIdx = line.indexOf(':');
+    if (colonIdx <= 0) continue;
+    const label = line.slice(0, colonIdx).trim().toLowerCase();
+    const val = line.slice(colonIdx + 1).trim();
+    if (!val) continue;
+
+    if (!fullName && /^(magac|name|full\s*name|macmiil)$/.test(label)) {
+      fullName = val.slice(0, 80);
+    } else if (!email && /^(email|e-mail|mail)$/.test(label)) {
+      email = val.toLowerCase().slice(0, 120);
+    } else if (/^(tel|telephone|mobile|whatsapp|wa|number|lambar)$/.test(label)) {
+      telLineValue = val.slice(0, 32);
+    } else if (/^(phone|device|model|handset)$/.test(label)) {
+      phoneLineValue = val.slice(0, 80);
+    } else if (!deviceId && /^(device\s*id|id|dev)$/.test(label)) {
+      deviceId = val.slice(0, 80);
+    }
+  }
+
+  if (!phone && telLineValue) {
+    phone = telLineValue;
+  }
+  if (phoneLineValue) {
+    const looksLikePhoneNumber = /^[+\d][\d\s()-]{5,}$/.test(phoneLineValue);
+    if (!phone && looksLikePhoneNumber) {
+      phone = phoneLineValue.slice(0, 32);
+    } else if (!deviceName) {
+      deviceName = phoneLineValue.slice(0, 80);
+    }
+  }
+
+  if (!email) {
+    const emailMatch = trimmed.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+    if (emailMatch) {
+      email = emailMatch[0].toLowerCase().slice(0, 120);
+    }
+  }
+
+  if (!isValidEmail(email)) {
+    return { ok: false, error: 'Email sax ah kama muuqdo xogta la soo diray.' };
+  }
+
+  return {
+    ok: true,
+    data: {
+      fullName: fullName || email.split('@')[0],
+      email,
+      phone,
+      deviceId,
+      deviceName: deviceName || (deviceId ? 'Android Phone' : ''),
+      hasReqCode,
+    },
+  };
+}
+
+export function importOfflineCustomerRequest(
+  rawText: string,
+  maxDevices?: number,
+): {
   ok: boolean;
   error?: string;
   user?: AdminUserRecord;
 } {
-  const match = rawText.trim().match(/NUUGE-REQ:([A-Za-z0-9_-]+)/);
-  if (!match) {
-    return { ok: false, error: 'Ku dheji fariinta WhatsApp ee wadata NUUGE-REQ:...' };
+  const parsedRes = parseCustomerRequestText(rawText);
+  if (!parsedRes.ok || !parsedRes.data) {
+    return { ok: false, error: parsedRes.error || 'Lama akhrin karin xogta macmiilka.' };
   }
-  try {
-    const parsed = JSON.parse(decodeUtf8Base64Url(match[1])) as {
-      n?: string;
-      e?: string;
-      p?: string;
-      d?: string;
-      m?: string;
-    };
-    const email = String(parsed.e || '').trim().toLowerCase().slice(0, 120);
-    if (!isValidEmail(email)) {
-      return { ok: false, error: 'Email sax ah kama muuqdo codsiga macmiilka.' };
-    }
-    const fullName = String(parsed.n || '').trim().slice(0, 80);
-    const phone = String(parsed.p || '').trim().slice(0, 32);
-    const deviceId = String(parsed.d || '').trim().slice(0, 80) || makeUuid();
-    const deviceName = String(parsed.m || '').trim().slice(0, 80) || 'Android Phone';
+  const { fullName, email, phone, deviceId, deviceName } = parsedRes.data;
+  const cleanMax = maxDevices !== undefined ? clampLocalMaxDevices(maxDevices) : undefined;
 
-    const users = readLocalUsers();
-    const now = Date.now();
-    let entry = users.find((u) => u.email === email);
-    if (entry) {
-      if (fullName) entry.fullName = fullName;
-      if (phone) entry.phone = phone;
+  const users = readLocalUsers();
+  const now = Date.now();
+  let entry = users.find((u) => u.email === email);
+  if (entry) {
+    if (fullName) entry.fullName = fullName;
+    if (phone) entry.phone = phone;
+    if (cleanMax !== undefined) entry.maxDevices = cleanMax;
+    if (deviceId) {
+      const devLabel = deviceName || 'Android Phone';
       if (!entry.boundDeviceId) {
         entry.boundDeviceId = deviceId;
-        entry.boundDeviceName = deviceName;
+        entry.boundDeviceName = devLabel;
       }
-      entry.lastLoginAt = now;
-    } else {
-      entry = {
-        id: makeUuid(),
-        email,
-        fullName,
-        phone,
-        passwordHash: '',
-        status: 'active',
-        boundDeviceId: deviceId,
-        boundDeviceName: deviceName,
-        activeKeyCode: null,
-        createdAt: now,
-        lastLoginAt: now,
-      };
-      users.unshift(entry);
+      if (getLocalUserAllowedDevices(entry).length === 0) {
+        entry.allowedDevices = [
+          {
+            deviceId,
+            deviceName: devLabel,
+            activatedAt: now,
+            lastSeenAt: now,
+          },
+        ];
+      }
     }
-    writeLocalUsers(users);
-    return {
-      ok: true,
-      user: localUsersToAdminRecords([entry], readLocalKeys())[0],
+    entry.lastLoginAt = now;
+  } else {
+    const devLabel = deviceName || 'Android Phone';
+    entry = {
+      id: makeUuid(),
+      email,
+      fullName,
+      phone,
+      passwordHash: '',
+      status: 'active',
+      boundDeviceId: deviceId || null,
+      boundDeviceName: deviceId ? devLabel : deviceName || null,
+      maxDevices: cleanMax ?? 1,
+      allowedDevices: deviceId
+        ? [
+            {
+              deviceId,
+              deviceName: devLabel,
+              activatedAt: now,
+              lastSeenAt: now,
+            },
+          ]
+        : [],
+      activeKeyCode: null,
+      createdAt: now,
+      lastLoginAt: now,
     };
-  } catch {
-    return { ok: false, error: 'Lama akhrin karin xogta codsiga macmiilka.' };
+    users.unshift(entry);
   }
+  writeLocalUsers(users);
+  return {
+    ok: true,
+    user: localUsersToAdminRecords([entry], readLocalKeys())[0],
+  };
+}
+
+export async function apiAdminImportCustomerRequest(
+  adminToken: string,
+  rawText: string,
+  maxDevices?: number,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  user?: AdminUserRecord;
+  parsed?: ParsedCustomerRequest;
+}> {
+  const parsedRes = parseCustomerRequestText(rawText);
+  if (!parsedRes.ok || !parsedRes.data) {
+    return { ok: false, error: parsedRes.error || 'Lama akhrin karin xogta macmiilka.' };
+  }
+  const parsedPayload = parsedRes.data;
+
+  if (adminToken && !adminToken.startsWith('local-admin:')) {
+    try {
+      const { res, data } = await fetchJsonOrThrowUnreachable<{
+        error?: string;
+        user?: AdminUserRecord;
+      }>('/api/admin/users/import-request', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify({
+          fullName: parsedPayload.fullName,
+          email: parsedPayload.email,
+          phone: parsedPayload.phone,
+          deviceId: parsedPayload.deviceId,
+          deviceName: parsedPayload.deviceName,
+          maxDevices: maxDevices !== undefined ? clampLocalMaxDevices(maxDevices) : undefined,
+        }),
+      });
+      if (!res.ok) {
+        return { ok: false, error: data.error || 'Could not import customer request.' };
+      }
+      return { ok: true, user: data.user, parsed: parsedPayload };
+    } catch (err) {
+      if (!(err instanceof ServerUnreachableError)) {
+        return { ok: false, error: 'Could not import customer request.' };
+      }
+    }
+  }
+
+  const offlineRes = importOfflineCustomerRequest(rawText, maxDevices);
+  return {
+    ...offlineRes,
+    parsed: parsedPayload,
+  };
+}
+
+export async function apiAdminCreateKeyFromCustomerRequest(
+  adminToken: string,
+  rawText: string,
+  validDays: number | 'lifetime',
+  maxDevices = 1,
+): Promise<{
+  ok: boolean;
+  error?: string;
+  key?: ActivationKeyRecord;
+  user?: AdminUserRecord;
+}> {
+  const cleanMax = clampLocalMaxDevices(maxDevices);
+  const imported = await apiAdminImportCustomerRequest(adminToken, rawText, cleanMax);
+  if (!imported.ok || !imported.user) {
+    return { ok: false, error: imported.error || 'Could not import customer details.' };
+  }
+
+  let targetUser = imported.user;
+  if ((targetUser.maxDevices ?? 1) !== cleanMax) {
+    const maxRes = await apiAdminSetUserMaxDevices(adminToken, targetUser.id, cleanMax);
+    if (maxRes.ok && maxRes.user) {
+      targetUser = maxRes.user;
+    }
+  }
+
+  const hasBoundDevice =
+    Boolean(imported.parsed?.deviceId) ||
+    Boolean(targetUser.boundDeviceId) ||
+    Boolean(targetUser.allowedDevices && targetUser.allowedDevices.length > 0);
+
+  const keyRes = hasBoundDevice
+    ? await apiAdminActivateUserNow(adminToken, targetUser, validDays)
+    : await apiAdminIssueKeyForUser(adminToken, targetUser, validDays);
+
+  if (!keyRes.ok || !keyRes.key) {
+    return { ok: false, error: 'Could not generate Active Key for this customer.' };
+  }
+
+  return {
+    ok: true,
+    key: keyRes.key,
+    user: keyRes.user ?? targetUser,
+  };
 }

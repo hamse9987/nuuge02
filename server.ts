@@ -956,6 +956,81 @@ async function startServer() {
     res.json({ key: record, user: publicUserShape(user, store.keys) });
   });
 
+  app.post('/api/admin/users/import-request', requireAdmin, (req, res) => {
+    const email = normalizeEmail(req.body?.email);
+    const fullName = sanitizeText(req.body?.fullName, 80);
+    const phone = sanitizeText(req.body?.phone, 32);
+    const rawDeviceId = sanitizeText(req.body?.deviceId, 80);
+    const rawDeviceName = sanitizeText(req.body?.deviceName, 80);
+    const requestedMaxDevices =
+      req.body?.maxDevices !== undefined ? clampMaxDevices(req.body.maxDevices) : undefined;
+
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'Valid email is required.' });
+      return;
+    }
+
+    const store = readStore();
+    const now = Date.now();
+    let user = store.users.find((u) => u.email === email);
+    if (user) {
+      if (fullName) user.fullName = fullName;
+      if (phone) user.phone = phone;
+      if (requestedMaxDevices !== undefined) {
+        user.maxDevices = requestedMaxDevices;
+      }
+      if (rawDeviceId) {
+        const deviceName = rawDeviceName || 'Android Phone';
+        if (!user.boundDeviceId) {
+          user.boundDeviceId = rawDeviceId;
+          user.boundDeviceName = deviceName;
+        }
+        const existingAllowed = getUserAllowedDevices(user);
+        if (existingAllowed.length === 0) {
+          user.allowedDevices = [
+            {
+              deviceId: rawDeviceId,
+              deviceName,
+              activatedAt: now,
+              lastSeenAt: now,
+            },
+          ];
+        }
+      }
+      user.lastLoginAt = now;
+    } else {
+      const deviceName = rawDeviceName || 'Android Phone';
+      user = {
+        id: crypto.randomUUID(),
+        email,
+        fullName,
+        phone,
+        passwordHash: '',
+        status: 'active',
+        boundDeviceId: rawDeviceId || null,
+        boundDeviceName: rawDeviceId ? deviceName : rawDeviceName || null,
+        maxDevices: requestedMaxDevices ?? 1,
+        allowedDevices: rawDeviceId
+          ? [
+              {
+                deviceId: rawDeviceId,
+                deviceName,
+                activatedAt: now,
+                lastSeenAt: now,
+              },
+            ]
+          : [],
+        activeKeyCode: null,
+        createdAt: now,
+        lastLoginAt: now,
+      };
+      store.users.unshift(user);
+    }
+
+    writeStore(store);
+    res.json({ user: publicUserShape(user, store.keys) });
+  });
+
   app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
     const id = sanitizeText(req.params.id, 64);
     const store = readStore();

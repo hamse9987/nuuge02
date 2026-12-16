@@ -36,9 +36,11 @@ import {
   apiAdminActivateUserNow,
   apiAdminClaim,
   apiAdminCreateKey,
+  apiAdminCreateKeyFromCustomerRequest,
   apiAdminCreateUser,
   apiAdminDeleteKey,
   apiAdminDeleteUser,
+  apiAdminImportCustomerRequest,
   apiAdminIssueKeyForUser,
   apiAdminLogin,
   apiAdminOverview,
@@ -56,9 +58,9 @@ import {
   getApiBase,
   getCustomApiBase,
   getSuggestedSharedOrigin,
-  importOfflineCustomerRequest,
   importOwnerPairingCode,
   KeyStatus,
+  parseCustomerRequestText,
   setCustomApiBase,
   UserStatus,
 } from '../engine/offlineApi';
@@ -111,8 +113,12 @@ function getRegistrationLink(): string {
   return `${origin}/?register=1`;
 }
 
-function getAppDownloadLink(): string {
-  return DEFAULT_APK_URL;
+function getAppDownloadLink(apkUrl?: string): string {
+  const clean = (apkUrl ?? '').trim();
+  if (!clean || clean.includes('hamse9987/nuuge01/releases')) {
+    return DEFAULT_APK_URL;
+  }
+  return clean;
 }
 
 function getAdminPortalLink(): string {
@@ -120,41 +126,63 @@ function getAdminPortalLink(): string {
   return `${origin}/?admin=1`;
 }
 
-function buildAppDownloadMessage(): string {
+function buildAppDownloadMessage(apkUrl?: string): string {
   const origin = getPublicAppOrigin();
   const originKind = getOriginKind(origin);
   const regLink = getRegistrationLink();
+  const dlLink = getAppDownloadLink(apkUrl);
   const lines: string[] = [];
 
   if (originKind !== 'local') {
     lines.push(
-      'Ka fur link-gan browser-kaaga si aad isu diiwaangeliso (xogtaadu toos ayay Admin-ka ugu dhacaysaa):',
+      '1) Ka fur link-gan browser-kaaga si aad isu diiwaangeliso (xogtaadu toos ayay Admin-ka ugu dhacaysaa):',
       regLink,
       '',
+      '2) Soo deji Nuuge Android APK si aad mobile-ka ugu shubato:',
+      dlLink,
+    );
+  } else {
+    lines.push(
+      'Soo deji Nuuge Android APK:',
+      dlLink,
     );
   }
 
   lines.push(
-    'Ama soo deji Nuuge Android APK:',
-    DEFAULT_APK_URL,
     '',
-    'Markaad isdiiwaangeliso, sug inta Admin-ku kuu soo dirayo Active Key ama taabo Send via WhatsApp.',
+    'Markaad isdiiwaangeliso, email-kaaga ayaan toos kuugu active garaynayaa ama Active Key-gaaga ayaan kuu soo dirayaa.',
   );
   return lines.join('\n');
 }
 
-function buildSendMessage(key: ActivationKeyRecord): string {
+function buildSendMessage(key: ActivationKeyRecord, apkUrl?: string): string {
   const origin = getPublicAppOrigin();
   const originKind = getOriginKind(origin);
+  const dlLink = getAppDownloadLink(apkUrl);
   if (originKind !== 'local') {
     const activateLink = `${origin}/?activate=${encodeURIComponent(key.keyCode)}`;
-    return `Nuuge Active Key for ${key.recipientName}: ${key.keyCode}\nSign in with your email & password, then enter this key or open: ${activateLink}`;
+    return [
+      `Nuuge Active Key for ${key.recipientName}: ${key.keyCode}`,
+      `Ku soo gal Nuuge APK email-ka iyo password-ka aad isku diiwaangelisay, ka dibna geli furahan (Active Key) ama fur: ${activateLink}`,
+      `Soo deji Nuuge Android APK: ${dlLink}`,
+    ].join('\n');
   }
-  return `Nuuge Active Key for ${key.recipientName}: ${key.keyCode}\nGeli furahan (Active Key) gudaha app-ka Nuuge si uu kuugu furmo.`;
+  return [
+    `Nuuge Active Key for ${key.recipientName}: ${key.keyCode}`,
+    `Geli furahan (Active Key) gudaha Nuuge Android APK si uu kuugu furmo.`,
+    `Soo deji Nuuge Android APK: ${dlLink}`,
+  ].join('\n');
 }
 
 function sanitizeContactDigits(contact: string): string {
-  return contact.replace(/\D/g, '');
+  const digits = contact.replace(/\D/g, '');
+  if (digits.length === 9 && (digits.startsWith('6') || digits.startsWith('7'))) {
+    return `252${digits}`;
+  }
+  if (digits.length === 10 && (digits.startsWith('06') || digits.startsWith('07'))) {
+    return `252${digits.slice(1)}`;
+  }
+  return digits;
 }
 
 export const AdminPortal: React.FC<AdminPortalProps> = ({
@@ -234,7 +262,15 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
   const [pairingConfirmPass, setPairingConfirmPass] = useState('');
   const [pairingConfirmErr, setPairingConfirmErr] = useState<string | null>(null);
   const [reqImportInput, setReqImportInput] = useState('');
+  const [reqValidDays, setReqValidDays] = useState('30');
+  const [reqMaxDevices, setReqMaxDevices] = useState(1);
+  const [reqCreatingKey, setReqCreatingKey] = useState(false);
+  const [reqCreatedKey, setReqCreatedKey] = useState<{
+    key: ActivationKeyRecord;
+    user: AdminUserRecord;
+  } | null>(null);
   const [reqImportFeedback, setReqImportFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [keyGenMode, setKeyGenMode] = useState<'whatsapp' | 'manual'>('whatsapp');
   const [serverConnectBusy, setServerConnectBusy] = useState(false);
   const [serverConnectFeedback, setServerConnectFeedback] = useState<{
     ok: boolean;
@@ -597,6 +633,81 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
       }
     } finally {
       setIssuingUserId(null);
+    }
+  };
+
+  const parsedReqPreview = useMemo(() => {
+    if (!reqImportInput.trim()) return null;
+    const res = parseCustomerRequestText(reqImportInput);
+    return res.ok && res.data ? res.data : null;
+  }, [reqImportInput]);
+
+  const handleImportCustomerOnly = async () => {
+    if (!reqImportInput.trim()) return;
+    setReqImportFeedback(null);
+    const res = await apiAdminImportCustomerRequest(adminToken ?? '', reqImportInput, reqMaxDevices);
+    if (!res.ok || !res.user) {
+      setReqImportFeedback({
+        ok: false,
+        text: res.error || 'Lama helin xogta macmiilka.',
+      });
+      return;
+    }
+    const imported = res.user;
+    setUsers((prev) => {
+      const exists = prev.some((u) => u.email === imported.email);
+      return exists
+        ? prev.map((u) => (u.email === imported.email ? imported : u))
+        : [imported, ...prev];
+    });
+    setReqImportInput('');
+    setReqImportFeedback({
+      ok: true,
+      text: `Waxaa lagu daray ${imported.fullName || imported.email} — hadda ka active garee ama u dir Active Key.`,
+    });
+  };
+
+  const handleCreateKeyFromWhatsApp = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    if (!reqImportInput.trim() || reqCreatingKey) return;
+    setReqCreatingKey(true);
+    setReqImportFeedback(null);
+    try {
+      const daysArg = reqValidDays === 'lifetime' ? 'lifetime' : Number(reqValidDays);
+      const res = await apiAdminCreateKeyFromCustomerRequest(
+        adminToken ?? '',
+        reqImportInput,
+        daysArg,
+        reqMaxDevices,
+      );
+      if (!res.ok || !res.key || !res.user) {
+        setReqImportFeedback({
+          ok: false,
+          text: res.error || 'Lama samayn karin Active Key xogtan.',
+        });
+        return;
+      }
+      const createdKey = res.key;
+      const updatedUser = res.user;
+      setKeys((prev) => {
+        const exists = prev.some((k) => k.id === createdKey.id);
+        return exists ? prev.map((k) => (k.id === createdKey.id ? createdKey : k)) : [createdKey, ...prev];
+      });
+      setUsers((prev) => {
+        const exists = prev.some((u) => u.email === updatedUser.email);
+        return exists
+          ? prev.map((u) => (u.email === updatedUser.email ? updatedUser : u))
+          : [updatedUser, ...prev];
+      });
+      setJustCreated(createdKey);
+      setReqCreatedKey({ key: createdKey, user: updatedUser });
+      setReqImportInput('');
+      setReqImportFeedback({
+        ok: true,
+        text: `Active Key (${createdKey.keyCode}) waa loo sameeyay ${updatedUser.fullName || updatedUser.email}!`,
+      });
+    } finally {
+      setReqCreatingKey(false);
     }
   };
 
@@ -1066,18 +1177,30 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <div className="flex flex-wrap gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => copyText('app-reg-link', getRegistrationLink())}
+                        onClick={() => copyText('app-full-invite', buildAppDownloadMessage(supportApkUrl))}
                         className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-semibold hover:bg-[var(--accent-hover)] transition-colors"
                       >
-                        {copiedId === 'app-reg-link' ? (
+                        {copiedId === 'app-full-invite' ? (
                           <Check className="w-3.5 h-3.5" />
                         ) : (
                           <Copy className="w-3.5 h-3.5" />
                         )}
-                        {copiedId === 'app-reg-link' ? 'Link Copied!' : 'Copy Registration Link'}
+                        {copiedId === 'app-full-invite' ? 'Invite Copied!' : 'Copy Invite (Register + APK)'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => copyText('app-reg-link', getRegistrationLink())}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--bg-muted)] text-[var(--text-primary)] text-xs font-semibold hover:bg-[var(--border-hairline)] transition-colors"
+                      >
+                        {copiedId === 'app-reg-link' ? (
+                          <Check className="w-3.5 h-3.5 text-[var(--accent-primary)]" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        {copiedId === 'app-reg-link' ? 'Link Copied!' : 'Copy Register Link'}
                       </button>
                       <a
-                        href={`https://wa.me/?text=${encodeURIComponent(buildAppDownloadMessage())}`}
+                        href={`https://wa.me/?text=${encodeURIComponent(buildAppDownloadMessage(supportApkUrl))}`}
                         target="_blank"
                         rel="noopener noreferrer"
                         className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--accent-tint)] text-[var(--accent-tint-fg)] text-xs font-semibold"
@@ -1086,7 +1209,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                         WhatsApp
                       </a>
                       <a
-                        href={`mailto:?subject=${encodeURIComponent('Register on Nuuge')}&body=${encodeURIComponent(buildAppDownloadMessage())}`}
+                        href={`mailto:?subject=${encodeURIComponent('Register & Download Nuuge APK')}&body=${encodeURIComponent(buildAppDownloadMessage(supportApkUrl))}`}
                         className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[var(--bg-muted)] text-[var(--text-primary)] text-xs font-semibold"
                       >
                         <Mail className="w-3.5 h-3.5" />
@@ -1103,13 +1226,13 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       <input
                         type="text"
                         readOnly
-                        value={getAppDownloadLink()}
+                        value={getAppDownloadLink(supportApkUrl)}
                         aria-label="Nuuge APK download link"
                         className="flex-1 px-3 py-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-tabular text-[var(--text-primary)] truncate"
                       />
                       <button
                         type="button"
-                        onClick={() => copyText('app-dl-link', getAppDownloadLink())}
+                        onClick={() => copyText('app-dl-link', getAppDownloadLink(supportApkUrl))}
                         className="inline-flex items-center gap-1 px-3 py-2 rounded-xl bg-[var(--bg-muted)] hover:bg-[var(--border-hairline)] text-xs font-semibold text-[var(--text-primary)] shrink-0"
                       >
                         {copiedId === 'app-dl-link' ? (
@@ -1598,91 +1721,220 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
 
                 {/* Generate & Send Key */}
                 <section className="bg-[var(--bg-surface)] border border-[var(--border-hairline)] rounded-2xl p-5 space-y-4">
-                  <h2 className="font-display text-base font-bold">Generate & Send Active Key</h2>
-                <form onSubmit={handleCreateKey} className="space-y-3.5">
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
-                      Recipient Name
-                    </label>
-                    <input
-                      type="text"
-                      value={recipientName}
-                      onChange={(e) => {
-                        setRecipientName(e.target.value);
-                        setFormError(null);
-                      }}
-                      placeholder="Tusaale: Xamse Cabdi"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
-                      Phone or Email (for sending)
-                    </label>
-                    <input
-                      type="text"
-                      value={recipientContact}
-                      onChange={(e) => setRecipientContact(e.target.value)}
-                      placeholder="Geli lambarka WhatsApp ama Email"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)]"
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    <div>
-                      <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
-                        Validity
-                      </label>
-                      <select
-                        value={validDays}
-                        onChange={(e) => setValidDays(e.target.value)}
-                        className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="font-display text-base font-bold">Generate & Send Active Key</h2>
+                    <div className="inline-flex rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-hairline)] p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setKeyGenMode('whatsapp')}
+                        className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors ${
+                          keyGenMode === 'whatsapp'
+                            ? 'bg-[var(--accent-primary)] text-white'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
                       >
-                        <option value="7">7 days</option>
-                        <option value="30">30 days</option>
-                        <option value="90">90 days</option>
-                        <option value="365">1 year</option>
-                        <option value="lifetime">Lifetime</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
-                        Allowed Mobiles
-                      </label>
-                      <select
-                        value={String(keyMaxDevices)}
-                        onChange={(e) => setKeyMaxDevices(Number(e.target.value))}
-                        className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                        WhatsApp Info
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setKeyGenMode('manual')}
+                        className={`px-2.5 py-1 text-[11px] font-semibold rounded-md transition-colors ${
+                          keyGenMode === 'manual'
+                            ? 'bg-[var(--accent-primary)] text-white'
+                            : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]'
+                        }`}
                       >
-                        <option value="1">1 Mobile Only</option>
-                        <option value="2">2 Mobiles</option>
-                        <option value="3">3 Mobiles</option>
-                        <option value="5">5 Mobiles</option>
-                        <option value="10">10 Mobiles</option>
-                      </select>
+                        Manual
+                      </button>
                     </div>
                   </div>
-                  <div>
-                    <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
-                      Note (optional)
-                    </label>
-                    <input
-                      type="text"
-                      value={notes}
-                      onChange={(e) => setNotes(e.target.value)}
-                      placeholder="Tusaale: Macmiil cusub · 30 maalmood"
-                      className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
-                    />
-                  </div>
-                  {formError && <p className="text-xs text-[var(--danger)]">{formError}</p>}
-                  <button
-                    type="submit"
-                    disabled={creating}
-                    className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[var(--accent-primary)] text-white text-sm font-semibold hover:bg-[var(--accent-hover)] disabled:opacity-40 transition-colors"
-                  >
-                    <Plus className="w-4 h-4" />
-                    {creating ? 'Generating...' : 'Generate Active Key'}
-                  </button>
-                </form>
+
+                  {keyGenMode === 'whatsapp' ? (
+                    <form onSubmit={handleCreateKeyFromWhatsApp} className="space-y-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="text-xs font-medium text-[var(--text-muted)]">
+                          Ku dheji xogta macmiilka (Magac, Email, Tel, Phone, NUUGE-REQ)
+                        </label>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const txt = await navigator.clipboard?.readText?.();
+                              if (txt) {
+                                setReqImportInput(txt);
+                                setReqImportFeedback(null);
+                              }
+                            } catch {
+                              // Clipboard unavailable
+                            }
+                          }}
+                          className="text-xs font-semibold text-[var(--accent-primary)] shrink-0"
+                        >
+                          Paste
+                        </button>
+                      </div>
+                      <textarea
+                        rows={4}
+                        value={reqImportInput}
+                        onChange={(e) => {
+                          setReqImportInput(e.target.value);
+                          setReqImportFeedback(null);
+                        }}
+                        placeholder={
+                          'Magac: Himself abdi\nEmail: hamseabdi111@gmail.com\nTel: 634433913\nPhone: samsung SM-A107F\nNUUGE-REQ:...'
+                        }
+                        className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-xs font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)] resize-y"
+                      />
+                      {parsedReqPreview && (
+                        <div className="px-3 py-2 rounded-xl bg-[var(--accent-tint)] text-[var(--accent-tint-fg)] text-xs space-y-0.5">
+                          <div className="font-semibold">
+                            {parsedReqPreview.fullName} · {parsedReqPreview.email}
+                          </div>
+                          <div className="font-mono-tabular text-[11px] opacity-90">
+                            {parsedReqPreview.phone ? `Tel: ${parsedReqPreview.phone}` : 'Tel: —'}
+                            {parsedReqPreview.deviceName ? ` · ${parsedReqPreview.deviceName}` : ''}
+                            {parsedReqPreview.deviceId ? ' · Phone ID ready' : ''}
+                          </div>
+                        </div>
+                      )}
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                            Validity
+                          </label>
+                          <select
+                            value={reqValidDays}
+                            onChange={(e) => setReqValidDays(e.target.value)}
+                            className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                          >
+                            <option value="7">7 days</option>
+                            <option value="30">30 days</option>
+                            <option value="90">90 days</option>
+                            <option value="365">1 year</option>
+                            <option value="lifetime">Lifetime</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                            Allowed Mobiles
+                          </label>
+                          <select
+                            value={String(reqMaxDevices)}
+                            onChange={(e) => setReqMaxDevices(Number(e.target.value))}
+                            className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                          >
+                            <option value="1">1 Mobile Only</option>
+                            <option value="2">2 Mobiles</option>
+                            <option value="3">3 Mobiles</option>
+                            <option value="5">5 Mobiles</option>
+                            <option value="10">10 Mobiles</option>
+                          </select>
+                        </div>
+                      </div>
+                      {reqImportFeedback && (
+                        <p
+                          className={`text-xs font-medium ${
+                            reqImportFeedback.ok ? 'text-[var(--accent-primary)]' : 'text-[var(--danger)]'
+                          }`}
+                        >
+                          {reqImportFeedback.text}
+                        </p>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={!reqImportInput.trim() || reqCreatingKey}
+                        className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[var(--accent-primary)] text-white text-sm font-semibold hover:bg-[var(--accent-hover)] disabled:opacity-40 transition-colors"
+                      >
+                        <KeyRound className="w-4 h-4" />
+                        {reqCreatingKey ? 'Creating Active Key...' : 'Create Active Key'}
+                      </button>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleCreateKey} className="space-y-3.5">
+                      <div>
+                        <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                          Recipient Name
+                        </label>
+                        <input
+                          type="text"
+                          value={recipientName}
+                          onChange={(e) => {
+                            setRecipientName(e.target.value);
+                            setFormError(null);
+                          }}
+                          placeholder="Tusaale: Xamse Cabdi"
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                          Phone or Email (for sending)
+                        </label>
+                        <input
+                          type="text"
+                          value={recipientContact}
+                          onChange={(e) => setRecipientContact(e.target.value)}
+                          placeholder="Geli lambarka WhatsApp ama Email"
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)]"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                            Validity
+                          </label>
+                          <select
+                            value={validDays}
+                            onChange={(e) => setValidDays(e.target.value)}
+                            className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                          >
+                            <option value="7">7 days</option>
+                            <option value="30">30 days</option>
+                            <option value="90">90 days</option>
+                            <option value="365">1 year</option>
+                            <option value="lifetime">Lifetime</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                            Allowed Mobiles
+                          </label>
+                          <select
+                            value={String(keyMaxDevices)}
+                            onChange={(e) => setKeyMaxDevices(Number(e.target.value))}
+                            className="w-full px-3 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                          >
+                            <option value="1">1 Mobile Only</option>
+                            <option value="2">2 Mobiles</option>
+                            <option value="3">3 Mobiles</option>
+                            <option value="5">5 Mobiles</option>
+                            <option value="10">10 Mobiles</option>
+                          </select>
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-[var(--text-muted)] mb-1">
+                          Note (optional)
+                        </label>
+                        <input
+                          type="text"
+                          value={notes}
+                          onChange={(e) => setNotes(e.target.value)}
+                          placeholder="Tusaale: Macmiil cusub · 30 maalmood"
+                          className="w-full px-3.5 py-2.5 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-sm focus:outline-none focus:border-[var(--accent-primary)]"
+                        />
+                      </div>
+                      {formError && <p className="text-xs text-[var(--danger)]">{formError}</p>}
+                      <button
+                        type="submit"
+                        disabled={creating}
+                        className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-[var(--accent-primary)] text-white text-sm font-semibold hover:bg-[var(--accent-hover)] disabled:opacity-40 transition-colors"
+                      >
+                        <Plus className="w-4 h-4" />
+                        {creating ? 'Generating...' : 'Generate Active Key'}
+                      </button>
+                    </form>
+                  )}
 
                 {justCreated && (
                   <div className="pt-4 border-t border-[var(--border-hairline)] space-y-3">
@@ -1703,7 +1955,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                     <div className="flex flex-wrap gap-2">
                       <button
                         type="button"
-                        onClick={() => copyText('new-msg', buildSendMessage(justCreated))}
+                        onClick={() => copyText('new-msg', buildSendMessage(justCreated, supportApkUrl))}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-[var(--accent-tint)] text-[var(--accent-tint-fg)]"
                       >
                         <Send className="w-3.5 h-3.5" />
@@ -1711,14 +1963,14 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       </button>
                       {justCreated.recipientContact.includes('@') ? (
                         <a
-                          href={`mailto:${encodeURIComponent(justCreated.recipientContact)}?subject=${encodeURIComponent('Your Nuuge Active Key')}&body=${encodeURIComponent(buildSendMessage(justCreated))}`}
+                          href={`mailto:${encodeURIComponent(justCreated.recipientContact)}?subject=${encodeURIComponent('Your Nuuge Active Key & APK')}&body=${encodeURIComponent(buildSendMessage(justCreated, supportApkUrl))}`}
                           className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-[var(--bg-muted)]"
                         >
                           Email Key
                         </a>
                       ) : sanitizeContactDigits(justCreated.recipientContact).length >= 7 ? (
                         <a
-                          href={`https://wa.me/${sanitizeContactDigits(justCreated.recipientContact)}?text=${encodeURIComponent(buildSendMessage(justCreated))}`}
+                          href={`https://wa.me/${sanitizeContactDigits(justCreated.recipientContact)}?text=${encodeURIComponent(buildSendMessage(justCreated, supportApkUrl))}`}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-[var(--bg-muted)]"
@@ -1872,56 +2124,147 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                       {users.filter((u) => !u.activeKeyCode && !u.issuedKeyCode).length} waiting for key
                     </span>
                   </div>
-                  <div className="px-5 py-3 bg-[var(--bg-canvas)]/60 border-b border-[var(--border-hairline)] flex flex-col sm:flex-row gap-2 sm:items-center">
-                    <input
-                      type="text"
+                  <div className="px-5 py-3.5 bg-[var(--bg-canvas)]/60 border-b border-[var(--border-hairline)] space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        Ka samee Active Key fariinta WhatsApp (Magac / Email / Tel / Phone / NUUGE-REQ)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const txt = await navigator.clipboard?.readText?.();
+                            if (txt) {
+                              setReqImportInput(txt);
+                              setReqImportFeedback(null);
+                            }
+                          } catch {
+                            // Clipboard unavailable
+                          }
+                        }}
+                        className="text-xs font-semibold text-[var(--accent-primary)]"
+                      >
+                        Paste from Clipboard
+                      </button>
+                    </div>
+                    <textarea
+                      rows={3}
                       value={reqImportInput}
                       onChange={(e) => {
                         setReqImportInput(e.target.value);
                         setReqImportFeedback(null);
                       }}
-                      placeholder="Ku dheji fariinta WhatsApp ee macmiilka (NUUGE-REQ:...)"
-                      className="flex-1 px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)]"
+                      placeholder={'Ku dheji fariinta WhatsApp ee macmiilka (Magac, Email, Tel, Phone, NUUGE-REQ:...)'}
+                      className="w-full px-3 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs font-mono-tabular focus:outline-none focus:border-[var(--accent-primary)] resize-y"
                     />
-                    <button
-                      type="button"
-                      disabled={!reqImportInput.trim()}
-                      onClick={() => {
-                        const res = importOfflineCustomerRequest(reqImportInput);
-                        if (!res.ok || !res.user) {
-                          setReqImportFeedback({
-                            ok: false,
-                            text: res.error || 'Lama helin xogta macmiilka.',
-                          });
-                          return;
-                        }
-                        const imported = res.user;
-                        setUsers((prev) => {
-                          const exists = prev.some((u) => u.email === imported.email);
-                          return exists
-                            ? prev.map((u) => (u.email === imported.email ? imported : u))
-                            : [imported, ...prev];
-                        });
-                        setReqImportInput('');
-                        setReqImportFeedback({
-                          ok: true,
-                          text: `Waxaa lagu daray ${imported.fullName || imported.email} — hadda u samee Active Key.`,
-                        });
-                      }}
-                      className="px-3.5 py-2 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-semibold hover:bg-[var(--accent-hover)] disabled:opacity-40 shrink-0"
-                    >
-                      Add from WhatsApp
-                    </button>
+                    {parsedReqPreview && (
+                      <div className="px-3 py-1.5 rounded-lg bg-[var(--accent-tint)] text-[var(--accent-tint-fg)] text-xs font-medium flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className="font-bold">{parsedReqPreview.fullName}</span>
+                        <span>· {parsedReqPreview.email}</span>
+                        {parsedReqPreview.phone && <span>· {parsedReqPreview.phone}</span>}
+                        {parsedReqPreview.deviceName && <span>· {parsedReqPreview.deviceName}</span>}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        aria-label="WhatsApp key validity"
+                        value={reqValidDays}
+                        onChange={(e) => setReqValidDays(e.target.value)}
+                        className="px-2.5 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs font-medium focus:outline-none focus:border-[var(--accent-primary)]"
+                      >
+                        <option value="7">7 days</option>
+                        <option value="30">30 days</option>
+                        <option value="90">90 days</option>
+                        <option value="365">1 year</option>
+                        <option value="lifetime">Lifetime</option>
+                      </select>
+                      <select
+                        aria-label="WhatsApp key allowed mobiles"
+                        value={String(reqMaxDevices)}
+                        onChange={(e) => setReqMaxDevices(Number(e.target.value))}
+                        className="px-2.5 py-2 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-hairline)] text-xs font-medium focus:outline-none focus:border-[var(--accent-primary)]"
+                      >
+                        <option value="1">1 Mobile Only</option>
+                        <option value="2">2 Mobiles</option>
+                        <option value="3">3 Mobiles</option>
+                        <option value="5">5 Mobiles</option>
+                        <option value="10">10 Mobiles</option>
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!reqImportInput.trim() || reqCreatingKey}
+                        onClick={() => handleCreateKeyFromWhatsApp()}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[var(--accent-primary)] text-white text-xs font-semibold hover:bg-[var(--accent-hover)] disabled:opacity-40 shrink-0"
+                      >
+                        <KeyRound className="w-3.5 h-3.5" />
+                        {reqCreatingKey ? 'Creating...' : 'Create Active Key'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!reqImportInput.trim() || reqCreatingKey}
+                        onClick={handleImportCustomerOnly}
+                        className="px-3 py-2 rounded-xl bg-[var(--bg-muted)] text-[var(--text-primary)] text-xs font-semibold hover:bg-[var(--border-hairline)] disabled:opacity-40 shrink-0"
+                      >
+                        Add User Only
+                      </button>
+                    </div>
                   </div>
                   {reqImportFeedback && (
                     <div
-                      className={`px-5 py-2 text-xs font-medium border-b border-[var(--border-hairline)] ${
+                      className={`px-5 py-2.5 text-xs font-medium border-b border-[var(--border-hairline)] ${
                         reqImportFeedback.ok
                           ? 'bg-[var(--accent-tint)] text-[var(--accent-tint-fg)]'
                           : 'bg-[var(--danger-tint)] text-[var(--danger)]'
                       }`}
                     >
                       {reqImportFeedback.text}
+                    </div>
+                  )}
+                  {reqCreatedKey && (
+                    <div className="px-5 py-3 bg-[var(--bg-canvas)] border-b border-[var(--border-hairline)] flex flex-wrap items-center justify-between gap-2.5">
+                      <div className="space-y-0.5">
+                        <div className="text-xs font-semibold text-[var(--accent-primary)]">
+                          Active Key Ready — {reqCreatedKey.user.fullName || reqCreatedKey.user.email}
+                        </div>
+                        <div className="font-mono-tabular text-sm font-bold text-[var(--text-primary)]">
+                          {reqCreatedKey.key.keyCode}
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => copyText('req-key-only', reqCreatedKey.key.keyCode)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[var(--bg-muted)] text-[var(--text-primary)]"
+                        >
+                          {copiedId === 'req-key-only' ? <Check className="w-3.5 h-3.5 text-[var(--accent-primary)]" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedId === 'req-key-only' ? 'Copied' : 'Copy Key'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => copyText('req-key-msg', buildSendMessage(reqCreatedKey.key, supportApkUrl))}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[var(--accent-tint)] text-[var(--accent-tint-fg)]"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          {copiedId === 'req-key-msg' ? 'Invite Copied!' : 'Copy Invite'}
+                        </button>
+                        {sanitizeContactDigits(reqCreatedKey.user.phone || reqCreatedKey.key.recipientContact).length >= 7 && (
+                          <a
+                            href={`https://wa.me/${sanitizeContactDigits(reqCreatedKey.user.phone || reqCreatedKey.key.recipientContact)}?text=${encodeURIComponent(buildSendMessage(reqCreatedKey.key, supportApkUrl))}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[var(--accent-primary)] text-white"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            Send WhatsApp
+                          </a>
+                        )}
+                        <a
+                          href={`mailto:${encodeURIComponent(reqCreatedKey.user.email)}?subject=${encodeURIComponent('Your Nuuge Active Key & APK')}&body=${encodeURIComponent(buildSendMessage(reqCreatedKey.key, supportApkUrl))}`}
+                          className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[var(--bg-muted)] text-[var(--text-primary)]"
+                        >
+                          Send Email
+                        </a>
+                      </div>
                     </div>
                   )}
                   {filteredUsers.length === 0 ? (
@@ -2156,7 +2499,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        copyText(`u-msg-${u.id}`, buildSendMessage(matchedKeyObj))
+                                        copyText(`u-msg-${u.id}`, buildSendMessage(matchedKeyObj, supportApkUrl))
                                       }
                                       className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[var(--accent-tint)] text-[var(--accent-tint-fg)]"
                                     >
@@ -2165,7 +2508,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                     </button>
                                     {sanitizeContactDigits(u.phone).length >= 7 && (
                                       <a
-                                        href={`https://wa.me/${sanitizeContactDigits(u.phone)}?text=${encodeURIComponent(buildSendMessage(matchedKeyObj))}`}
+                                        href={`https://wa.me/${sanitizeContactDigits(u.phone)}?text=${encodeURIComponent(buildSendMessage(matchedKeyObj, supportApkUrl))}`}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[var(--accent-primary)] text-white"
@@ -2174,7 +2517,7 @@ export const AdminPortal: React.FC<AdminPortalProps> = ({
                                       </a>
                                     )}
                                     <a
-                                      href={`mailto:${encodeURIComponent(u.email)}?subject=${encodeURIComponent('Your Nuuge Active Key')}&body=${encodeURIComponent(buildSendMessage(matchedKeyObj))}`}
+                                      href={`mailto:${encodeURIComponent(u.email)}?subject=${encodeURIComponent('Your Nuuge Active Key & APK')}&body=${encodeURIComponent(buildSendMessage(matchedKeyObj, supportApkUrl))}`}
                                       className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-[var(--bg-muted)] text-[var(--text-primary)]"
                                     >
                                       Send Email
